@@ -58,6 +58,8 @@ When `maxFileSizeMB` is enabled (since `2.1.0`), indexed files are used:
 - `filename-YYYY-MM-DD-1.log`
 - `filename-YYYY-MM-DD-2.log`
 
+On startup and every date change, size rotation resumes the highest numbered log for that date. An index already archived in either directory is skipped. The next record starts a new segment only if it would exceed the limit of a nonempty file. A single oversized record stays intact.
+
 ## File Formats
 
 Cleanup and archiving match regular files with the exact base name, a valid calendar date, an optional positive segment number without leading zeros and a supported extension. Use a distinct base name for each writer in a shared directory.

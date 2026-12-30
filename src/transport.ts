@@ -20,6 +20,7 @@ import {
   getCurrentDate,
 } from './utils/file-system';
 import { PinoLogEntry, shouldWriteLog } from './utils/level-filter';
+import { findSegmentIndex } from './utils/managed-files';
 import { rotateLogFile } from './utils/file-rotation';
 
 export interface FileTransportOptions {
@@ -131,8 +132,14 @@ export default function fileTransport(options: FileTransportOptions) {
       ? Math.max(1, Math.floor(normalizedMaxFileSizeMB * 1024 * 1024))
       : undefined;
   const normalizedMaxFiles = normalizeMaxFiles(maxFiles);
+  ensureLogDirectoryExists(logDirectory);
+  const getInitialIndex = (date: string) =>
+    maxFileSizeBytes === undefined
+      ? 0
+      : findSegmentIndex(logDirectory, safeFilename, date, archiveDirectory);
+
   let currentDate = getCurrentDate();
-  let currentFileIndex = 0;
+  let currentFileIndex = getInitialIndex(currentDate);
   let activeLogFilename = formatLogFilename(
     safeFilename,
     currentDate,
@@ -140,15 +147,6 @@ export default function fileTransport(options: FileTransportOptions) {
   );
   const getActiveLogPath = () => join(logDirectory, activeLogFilename);
 
-  try {
-    // Ensure log directory exists
-    ensureLogDirectoryExists(logDirectory);
-  } catch (error) {
-    console.error('Error initializing file transport:', error);
-    // Continue execution even if initialization fails
-  }
-  
-  // Create write stream
   let stream: Writable = createLogFileStream(getActiveLogPath());
   let currentFileSize = getFileSizeSafe(getActiveLogPath());
 
@@ -256,75 +254,85 @@ export default function fileTransport(options: FileTransportOptions) {
 
   // Function to schedule buffer flush
   const handleScheduleFlush = () => {
-    flushTimer = scheduleFlush(flushTimer, () => {
-      void handleFlushBuffer();
-    }, flushInterval);
+    flushTimer = scheduleFlush(
+      flushTimer,
+      () => {
+        void handleFlushBuffer();
+      },
+      flushInterval,
+    );
   };
 
-  return build(
-    async function (source) {
-      for await (const obj of source as AsyncIterable<PinoLogEntry>) {
-        try {
-          // Check if log should be written based on level
-          if (!shouldWriteLog(obj, level)) {
-            continue; // Skip this log entry
-          }
-
-          // Check if date has changed
-          const nextDate = getCurrentDate();
-          if (nextDate !== currentDate) {
-            // Flush buffer before rotating
-            await handleFlushBuffer();
-
-            currentFileIndex = 0;
-            const nextActiveFilename = formatLogFilename(
-              safeFilename,
-              nextDate,
-              currentFileIndex,
-            );
-
-            // Rotate log file
-            stream = await rotateLogFile(
-              stream,
-              logDirectory,
-              safeFilename,
-              nextDate,
-              retentionDays,
-              archiveFormat,
-              compressionLevel,
-              archiveDirectory,
-              cleanupOnRotation,
-              archiveOnRotation,
-              normalizedMaxFiles,
-            );
-            currentDate = nextDate;
-            activeLogFilename = nextActiveFilename;
-            currentFileSize = getFileSizeSafe(getActiveLogPath());
-          }
-
-          // Add log entry to buffer
-          buffer.push(JSON.stringify(obj) + '\n');
-
-          // Flush buffer if it reaches bufferSize
-          if (buffer.length >= bufferSize) {
-            await handleFlushBuffer();
-          } else {
-            // Schedule flush if not already scheduled
-            handleScheduleFlush();
-          }
-        } catch (error) {
-          console.error('Error processing log entry:', error);
-          // Continue processing other log entries
+  async function consume(source: AsyncIterable<PinoLogEntry>) {
+    for await (const obj of source) {
+      try {
+        // Check if log should be written based on level
+        if (!shouldWriteLog(obj, level)) {
+          continue; // Skip this log entry
         }
-      }
 
-      // Flush remaining buffer when source ends
-      await handleFlushBuffer();
+        // Check if date has changed
+        const nextDate = getCurrentDate();
+        if (nextDate !== currentDate) {
+          // Flush buffer before rotating
+          await handleFlushBuffer();
+
+          currentFileIndex = getInitialIndex(nextDate);
+          const nextActiveFilename = formatLogFilename(
+            safeFilename,
+            nextDate,
+            currentFileIndex,
+          );
+
+          // Rotate log file
+          stream = await rotateLogFile(
+            stream,
+            logDirectory,
+            safeFilename,
+            { date: nextDate, name: nextActiveFilename },
+            retentionDays,
+            archiveFormat,
+            compressionLevel,
+            archiveDirectory,
+            cleanupOnRotation,
+            archiveOnRotation,
+            normalizedMaxFiles,
+          );
+          currentDate = nextDate;
+          activeLogFilename = nextActiveFilename;
+          currentFileSize = getFileSizeSafe(getActiveLogPath());
+        }
+
+        // Add log entry to buffer
+        buffer.push(JSON.stringify(obj) + '\n');
+
+        // Flush buffer if it reaches bufferSize
+        if (buffer.length >= bufferSize) {
+          await handleFlushBuffer();
+        } else {
+          // Schedule flush if not already scheduled
+          handleScheduleFlush();
+        }
+      } catch (error) {
+        console.error('Error processing log entry:', error);
+        // Continue processing other log entries
+      }
+    }
+  }
+
+  let processing: Promise<void>;
+  const transport = build(
+    (source) => {
+      processing = consume(source);
+      return processing;
     },
     {
       async close() {
         try {
-          // Flush any remaining buffer
+          // The last entry can still be rotating when the input emits end.
+          if (transport.readableEnded) {
+            await processing;
+          }
           await handleFlushBuffer();
 
           await closeStream(stream);
@@ -345,6 +353,7 @@ export default function fileTransport(options: FileTransportOptions) {
       },
     },
   );
+  return transport;
 }
 
 function normalizeFilename(filename: string, fallback: string): string {
@@ -355,7 +364,10 @@ function normalizeFilename(filename: string, fallback: string): string {
   }
 
   if (base !== filename) {
-    console.warn('Filename contains path separators, using basename:', filename);
+    console.warn(
+      'Filename contains path separators, using basename:',
+      filename,
+    );
   }
 
   return base;

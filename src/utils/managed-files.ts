@@ -40,3 +40,35 @@ export function listManagedFiles(
   }
   return files;
 }
+
+/** Resume the newest writable segment, skipping indexes already archived. */
+export function findSegmentIndex(
+  logDirectory: string,
+  filename: string,
+  date: string,
+  archiveDirectory?: string,
+): number {
+  let index = 0;
+  const directories = new Set([logDirectory, archiveDirectory || logDirectory]);
+  for (const directory of directories) {
+    try {
+      for (const file of listManagedFiles(directory, filename)) {
+        if (!file.name.startsWith(`${filename}-${date}`)) {
+          continue;
+        }
+        if (file.name.endsWith('.log')) {
+          if (directory === logDirectory) {
+            index = Math.max(index, file.index);
+          }
+        } else {
+          index = Math.max(index, file.index + 1);
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.error(`Error reading segments in ${directory}:`, error);
+      }
+    }
+  }
+  return index;
+}

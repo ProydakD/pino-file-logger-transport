@@ -9,7 +9,7 @@ export async function rotateLogFile(
   stream: Writable,
   logDirectory: string,
   filename: string,
-  currentDate: string,
+  next: { date: string; name: string },
   retentionDays: number,
   archiveFormat: ArchiveFormat = 'zip',
   compressionLevel: number = 6,
@@ -18,8 +18,6 @@ export async function rotateLogFile(
   archiveOnRotation: boolean = false,
   maxFiles?: number,
 ): Promise<Writable> {
-  const nextLogFilename = `${filename}-${currentDate}.log`;
-
   try {
     // Close current stream
     stream.end();
@@ -37,20 +35,20 @@ export async function rotateLogFile(
         retentionDays,
         archiveDirectory,
         maxFiles,
-        [nextLogFilename],
+        [next.name],
       );
     }
-    
+
     // Optionally archive old log files if enabled
     if (archiveOnRotation) {
       await archiveLogFiles(
-        logDirectory, 
-        filename, 
-        currentDate,
+        logDirectory,
+        filename,
+        next.date,
         archiveFormat,
         compressionLevel,
         archiveDirectory,
-        nextLogFilename,
+        next.name,
       );
     }
   } catch (error) {
@@ -58,7 +56,7 @@ export async function rotateLogFile(
   }
 
   // Create new stream with new date
-  const newLogFilePath = join(logDirectory, nextLogFilename);
-  
+  const newLogFilePath = join(logDirectory, next.name);
+
   return createLogFileStream(newLogFilePath);
 }
