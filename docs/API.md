@@ -60,6 +60,8 @@ When `maxFileSizeMB` is enabled (since `2.1.0`), indexed files are used:
 
 ## File Formats
 
+Cleanup and archiving match regular files with the exact base name, a valid calendar date, an optional positive segment number without leading zeros and a supported extension. Use a distinct base name for each writer in a shared directory.
+
 ### Log Files
 ```
 filename-YYYY-MM-DD.log

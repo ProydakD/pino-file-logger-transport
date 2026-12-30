@@ -1,5 +1,6 @@
-import { existsSync, readdirSync, unlinkSync } from 'fs';
+import { existsSync, unlinkSync } from 'fs';
 import { join } from 'path';
+import { listManagedFiles, type ManagedFile } from './managed-files';
 
 /**
  * Calculates the cutoff date based on retention days
@@ -12,62 +13,6 @@ function calculateCutoffDate(retentionDays: number): Date {
   const cutoffDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   cutoffDate.setDate(cutoffDate.getDate() - retentionDays);
   return cutoffDate;
-}
-
-interface ManagedFile {
-  name: string;
-  date: Date;
-  index: number;
-}
-
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function toDateWithoutTime(dateValue: string): Date | null {
-  const [year, month, day] = dateValue.split('-').map((part) => Number(part));
-  if (
-    !Number.isInteger(year) ||
-    !Number.isInteger(month) ||
-    !Number.isInteger(day)
-  ) {
-    return null;
-  }
-
-  return new Date(year, month - 1, day);
-}
-
-/**
- * Extracts managed file metadata from filename.
- *
- * Supported formats:
- * - filename-YYYY-MM-DD.log
- * - filename-YYYY-MM-DD-<index>.log
- * - filename-YYYY-MM-DD.(zip|tar|tar.gz)
- */
-function extractManagedFile(
-  file: string,
-  filename: string,
-): ManagedFile | null {
-  const pattern = new RegExp(
-    `^${escapeRegex(filename)}-(\\d{4}-\\d{2}-\\d{2})(?:-(\\d+))?\\.(log|zip|tar\\.gz|tar)$`,
-  );
-  const dateMatch = file.match(pattern);
-  if (!dateMatch) {
-    return null;
-  }
-
-  const fileDate = toDateWithoutTime(dateMatch[1]);
-  if (!fileDate) {
-    return null;
-  }
-
-  const index = dateMatch[2] ? Number(dateMatch[2]) : 0;
-  return {
-    name: file,
-    date: fileDate,
-    index: Number.isFinite(index) ? index : 0,
-  };
 }
 
 /**
@@ -97,14 +42,7 @@ function processDirectoryFiles(
   protectedFiles: Set<string>,
 ): void {
   try {
-    // Get all files in directory
-    const files = readdirSync(directory);
-
-    // Build managed file list (logs + archives with supported naming scheme)
-    const managedFiles = files
-      .map((file) => extractManagedFile(file, filename))
-      .filter((file): file is ManagedFile => file !== null);
-
+    const managedFiles = listManagedFiles(directory, filename);
     const remainingFiles = new Map<string, ManagedFile>();
     managedFiles.forEach((file) => {
       remainingFiles.set(file.name, file);

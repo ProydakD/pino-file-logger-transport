@@ -1,7 +1,8 @@
-import { createWriteStream, existsSync, readdirSync, unlinkSync } from 'fs';
+import { createWriteStream, existsSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import archiver from 'archiver';
 import type { ArchiveFormat } from '../types';
+import { listManagedFiles } from './managed-files';
 import { ensureLogDirectoryExists } from './file-system';
 
 /**
@@ -24,27 +25,26 @@ export async function archiveLogFiles(
   activeLogFilename?: string,
 ): Promise<void> {
   try {
-    // Check if log directory exists
-    if (!existsSync(logDirectory)) {
-      console.warn(`Log directory does not exist: ${logDirectory}`);
+    if (archiveFormat === 'none' || !existsSync(logDirectory)) {
       return;
     }
 
-    // Get all files in log directory
-    const files = readdirSync(logDirectory);
+    for (const { name } of listManagedFiles(logDirectory, filename)) {
+      if (
+        !name.endsWith('.log') ||
+        name === `${filename}-${currentDate}.log` ||
+        name === activeLogFilename
+      ) {
+        continue;
+      }
 
-    // Filter files that match our pattern and are log files
-    const logFiles = files.filter(
-      (file) =>
-        file.startsWith(filename) &&
-        file.endsWith('.log') &&
-        file !== `${filename}-${currentDate}.log` && // Don't archive current file
-        file !== activeLogFilename, // Don't archive active indexed file
-    );
-
-    // Archive each log file
-    for (const logFile of logFiles) {
-      await archiveSingleLogFile(logDirectory, logFile, archiveFormat, compressionLevel, archiveDirectory);
+      await archiveSingleLogFile(
+        logDirectory,
+        name,
+        archiveFormat,
+        compressionLevel,
+        archiveDirectory,
+      );
     }
   } catch (error) {
     console.error('Error archiving log files:', error);
@@ -67,11 +67,6 @@ async function archiveSingleLogFile(
   compressionLevel: number = 6,
   archiveDirectory?: string,
 ): Promise<void> {
-  // If archive format is 'none', skip archiving and keep the file
-  if (archiveFormat === 'none') {
-    return;
-  }
-
   const logFilePath = join(logDirectory, logFile);
   
   // Determine archive directory and path
