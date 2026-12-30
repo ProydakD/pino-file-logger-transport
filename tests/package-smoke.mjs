@@ -6,12 +6,14 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { inflateRawSync } from 'node:zlib';
 import pino from 'pino';
 import fileTransport from 'pino-file-logger-transport';
 
 const commonJS = createRequire(import.meta.url);
 const target = 'pino-file-logger-transport';
+const slowArchive = new URL('./slow-archive.mjs', import.meta.url);
 
 function createDirectory(t) {
   const directory = mkdtempSync(join(tmpdir(), 'pino-package-'));
@@ -99,9 +101,7 @@ for (const { name, count, maxFiles, slow } of [
       const archiveDirectory = createDirectory(t);
       const transport = pino.transport({
         target,
-        worker: slow
-          ? { execArgv: ['--require', commonJS.resolve('./slow-archive.cjs')] }
-          : {},
+        worker: slow ? { execArgv: ['--import', slowArchive.href] } : {},
         options: {
           logDirectory,
           archiveDirectory,
@@ -127,6 +127,9 @@ for (const { name, count, maxFiles, slow } of [
       }
       transport.end();
       await closed;
+      // ThreadStream queues errors with setImmediate. Worker termination can
+      // emit close first, before that queued error reaches the listener.
+      await setImmediate();
 
       const logs = readdirSync(logDirectory);
       const archives = readdirSync(archiveDirectory);
