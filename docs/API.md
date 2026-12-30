@@ -73,3 +73,5 @@ filename-YYYY-MM-DD-2.log
 - ZIP: `filename-YYYY-MM-DD.zip`
 - GZIP: `filename-YYYY-MM-DD.tar.gz`
 - TAR: `filename-YYYY-MM-DD.tar`
+
+An archive is finalized in a temporary file before publication. If the destination already exists, both the archive and source log are kept and the error is reported to stderr. Normal retention still applies. On volumes without hard links, an exclusive copy can be visible while it is in progress.
