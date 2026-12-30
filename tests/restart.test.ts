@@ -78,3 +78,60 @@ it('protects the existing segment when changing to a previously used date', asyn
   await closeTransport(transport);
   expect(readFileSync(next, 'utf8')).toBe(line.repeat(2));
 });
+
+it.each([undefined, 1])(
+  'preserves a partial UTF-8 character and separates the next record on date change (size %s)',
+  async (maxFileSizeMB) => {
+    const logDirectory = createLogDirectory();
+    const next = join(logDirectory, 'log-2026-03-16.log');
+    const prefix = Buffer.from('{"msg":"ж').subarray(0, -1);
+    writeFileSync(next, prefix);
+    const transport = fileTransport({
+      logDirectory,
+      maxFileSizeMB,
+      archiveFormat: 'none',
+      bufferSize: 1,
+    });
+    vi.setSystemTime(new Date(2026, 2, 16, 1));
+    transport.write(line.repeat(2));
+    await closeTransport(transport);
+    expect(readFileSync(next)).toEqual(
+      Buffer.concat([prefix, Buffer.from('\n' + line.repeat(2))]),
+    );
+  },
+);
+
+it('leaves an incomplete segment alone on idle and filtered restarts', async () => {
+  const logDirectory = createLogDirectory();
+  const path = join(logDirectory, base + '-7.log');
+  const prefix = 'x'.repeat(28);
+  writeFileSync(path, prefix);
+  const options = { logDirectory, maxFileSizeMB };
+  await closeTransport(fileTransport(options));
+  const transport = fileTransport(options);
+  transport.write('{"level":10}\n');
+  await closeTransport(transport);
+  expect(readFileSync(path, 'utf8')).toBe(prefix);
+  expect(readdirSync(logDirectory)).toEqual([base + '-7.log']);
+});
+
+it.each([0, 1])(
+  'includes a missing LF in the size check (%i byte overflow)',
+  async (overflow) => {
+    const logDirectory = createLogDirectory();
+    const path = join(logDirectory, base + '-1.log');
+    const prefix = line.slice(0, -1) + 'x'.repeat(overflow);
+    writeFileSync(path, prefix);
+    const transport = fileTransport({
+      logDirectory,
+      maxFileSizeMB,
+      archiveFormat: 'none',
+    });
+    transport.write(line.repeat(2));
+    await closeTransport(transport);
+    expect(readFileSync(path, 'utf8')).toBe(overflow ? prefix : line.repeat(2));
+    expect(readFileSync(join(logDirectory, base + '-2.log'), 'utf8')).toBe(
+      overflow ? line.repeat(2) : line,
+    );
+  },
+);

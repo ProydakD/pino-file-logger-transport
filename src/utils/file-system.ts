@@ -1,5 +1,12 @@
 import { once } from 'events';
-import { mkdirSync, existsSync, openSync, closeSync, fstatSync } from 'fs';
+import {
+  mkdirSync,
+  existsSync,
+  openSync,
+  closeSync,
+  fstatSync,
+  readSync,
+} from 'fs';
 import SonicBoom from 'sonic-boom';
 
 /**
@@ -28,6 +35,23 @@ export function getCurrentDate(): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
+function missingLineBreak(path: string, size: number): string {
+  if (size === 0) {
+    return '';
+  }
+  // The append descriptor is write-only. Preserve even a torn UTF-8 sequence.
+  const reader = openSync(path, 'r');
+  try {
+    const tail = Buffer.alloc(1);
+    if (readSync(reader, tail, 0, 1, size - 1) !== 1) {
+      throw new Error('Cannot read the last byte of log file: ' + path);
+    }
+    return tail[0] === 0x0a ? '' : '\n';
+  } finally {
+    closeSync(reader);
+  }
+}
+
 function openDestination(path: string) {
   // Startup cleanup is synchronous. Reserve a slot only after opening the file.
   const fd = openSync(path, 'a');
@@ -36,7 +60,13 @@ function openDestination(path: string) {
     if (!stats.isFile()) {
       throw new Error(`Expected a regular log file: ${path}`);
     }
-    return { stream: new SonicBoom({ fd }), size: stats.size };
+    const separator = missingLineBreak(path, stats.size);
+    // Reserve the byte for rotation, but only write it with the first batch.
+    return {
+      stream: new SonicBoom({ fd }),
+      separator,
+      appendOffset: stats.size + separator.length,
+    };
   } catch (error) {
     closeSync(fd);
     throw error;
@@ -44,18 +74,15 @@ function openDestination(path: string) {
 }
 
 export function createLogFileStream(logFilePath: string) {
-  let destination: SonicBoom | undefined;
-  let initialSize = 0;
+  let destination: ReturnType<typeof openDestination> | undefined;
   try {
-    const opened = openDestination(logFilePath);
-    destination = opened.stream;
-    initialSize = opened.size;
+    destination = openDestination(logFilePath);
   } catch (error) {
     console.error('Error opening log file:', error);
   }
 
   async function close(discard = false) {
-    const stream = destination;
+    const stream = destination?.stream;
     destination = undefined;
     if (!stream) {
       return;
@@ -74,16 +101,17 @@ export function createLogFileStream(logFilePath: string) {
   }
 
   return {
-    initialSize,
+    appendOffset: destination?.appendOffset ?? 0,
     get isOpen() {
       return destination !== undefined;
     },
     async write(chunk: string) {
       if (destination) {
         try {
-          destination.write(chunk);
+          destination.stream.write(destination.separator + chunk);
           // Keep this batch available until the async write succeeds.
-          await once(destination, 'drain');
+          await once(destination.stream, 'drain');
+          destination.separator = '';
           return;
         } catch (error) {
           console.error('Error writing log file:', error);

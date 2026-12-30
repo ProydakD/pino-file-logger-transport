@@ -67,6 +67,8 @@ The level filter uses the parsed object. The file receives the original JSON tex
 
 File opening is synchronous at startup and rotation, before cleanup. Writes are asynchronous. If opening or writing fails, the affected batch and subsequent batches for that segment go to stderr with the `FALLBACK:` prefix. A partial write may also leave a prefix in the log file. Rotation attempts to open the next file normally.
 
+Resuming a nonempty log requires read access to its last byte. If the transport cannot read it, opening fails. If the file lacks a final LF, the transport preserves the existing bytes and inserts one LF before the first accepted record. The LF counts toward both size limits. If the record and LF would exceed the segment limit, the record starts a new segment without a leading LF. An idle restart or filtered input leaves the original bytes intact.
+
 ## Internal Functions
 
 ### `createRotatingFile()`

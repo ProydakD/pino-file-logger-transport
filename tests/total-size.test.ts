@@ -81,12 +81,34 @@ it('counts aliases only once and keeps the active log even above the limit', asy
   const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
   transport.write('{"msg":"abc"}\n');
   await closeTransport(transport);
-  expect(readFileSync(active, 'utf8')).toBe('123{"msg":"abc"}\n');
+  expect(readFileSync(active, 'utf8')).toBe('123\n{"msg":"abc"}\n');
   expect(readdirSync(logDirectory)).toEqual([day + '.log']);
   expect(warning).toHaveBeenCalledWith(
     expect.stringContaining('maxTotalSizeMB'),
     expect.any(String),
   );
+});
+
+it('counts the missing LF when a batch crosses the shared budget', async () => {
+  const logDirectory = createLogDirectory();
+  const active = join(logDirectory, day + '.log');
+  const line = '{"msg":"abc"}\n';
+  writeFileSync(active, '123');
+  writeFileSync(join(logDirectory, 'log-2026-03-14.zip'), '12');
+  const transport = fileTransport({
+    logDirectory,
+    maxTotalSizeMB: (5 + line.length) / megabyte,
+    bufferSize: 1,
+  });
+  try {
+    transport.write(line);
+    await vi.waitFor(() => {
+      expect(readdirSync(logDirectory)).toEqual([day + '.log']);
+    });
+    expect(readFileSync(active, 'utf8')).toBe('123\n' + line);
+  } finally {
+    await closeTransport(transport);
+  }
 });
 
 it('ignores a nonpositive budget', async () => {

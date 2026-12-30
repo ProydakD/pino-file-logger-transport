@@ -40,7 +40,7 @@ export function createRotatingFile(
   const getActiveLogPath = () => join(logDirectory, activeLogFilename);
 
   let stream = createLogFileStream(getActiveLogPath());
-  let currentFileSize = stream.initialSize;
+  let currentFileSize = stream.appendOffset;
 
   let activeSizeLimit: number | undefined;
 
@@ -80,7 +80,7 @@ export function createRotatingFile(
     currentFileIndex = nextIndex;
     activeLogFilename = formatLogFilename(filename, nextDate, nextIndex);
     stream = createLogFileStream(getActiveLogPath());
-    currentFileSize = stream.initialSize;
+    currentFileSize = stream.appendOffset;
     if (!stream.isOpen) {
       return;
     }
