@@ -4,23 +4,14 @@
  * A transport for Pino that writes logs to files with rotation and archiving capabilities.
  */
 
-import { statSync } from 'fs';
-import { once } from 'events';
-import { basename, join } from 'path';
-import { Writable } from 'stream';
+import { basename } from 'path';
 import build from 'pino-abstract-transport';
 
 import type { ArchiveFormat, LogLevel } from './types';
-import { archiveLogFiles } from './utils/archiver';
-import { flushBuffer, scheduleFlush } from './utils/buffer';
-import { cleanupOldFiles } from './utils/file-cleanup';
-import {
-  createLogFileStream,
-  ensureLogDirectoryExists,
-  getCurrentDate,
-} from './utils/file-system';
+import { createLogBuffer } from './utils/buffer';
+import { ensureLogDirectoryExists, getCurrentDate } from './utils/file-system';
 import { PinoLogEntry, shouldWriteLog } from './utils/level-filter';
-import { rotateLogFile } from './utils/file-rotation';
+import { createRotatingFile } from './utils/file-rotation';
 
 export interface FileTransportOptions {
   /**
@@ -47,7 +38,7 @@ export interface FileTransportOptions {
   bufferSize?: number;
 
   /**
-   * Flush interval in milliseconds
+   * Milliseconds from the first buffered entry until a flush is scheduled
    * @default 1000
    */
   flushInterval?: number;
@@ -77,13 +68,13 @@ export interface FileTransportOptions {
   archiveDirectory?: string;
 
   /**
-   * Whether to perform cleanup and archiving on date rotation
+   * Whether to clean up after rotation
    * @default true
    */
   cleanupOnRotation?: boolean;
 
   /**
-   * Whether to archive files on date rotation
+   * Whether to archive files on date or size rotation
    * @default false
    */
   archiveOnRotation?: boolean;
@@ -99,6 +90,13 @@ export interface FileTransportOptions {
    * @default undefined (disabled)
    */
   maxFiles?: number;
+
+  /**
+   * Combined size budget for logs and archives in MiB, including the active file.
+   * Checked during cleanup. The active file is never removed.
+   * @default undefined (disabled)
+   */
+  maxTotalSizeMB?: number;
 }
 
 /**
@@ -107,245 +105,88 @@ export interface FileTransportOptions {
  * @param options - Configuration options for the transport
  * @returns A writable stream that can be used as a Pino transport
  */
-export default function fileTransport(options: FileTransportOptions) {
+export function fileTransport(options: FileTransportOptions) {
   const {
     logDirectory,
     filename = 'log',
-    retentionDays = 7,
     bufferSize = 100,
     flushInterval = 1000,
     level = 'info',
-    archiveFormat = 'zip',
-    compressionLevel = 6,
-    archiveDirectory,
-    cleanupOnRotation = true,
-    archiveOnRotation = false,
-    maxFileSizeMB,
-    maxFiles,
   } = options;
 
-  const safeFilename = normalizeFilename(filename, 'log');
-  const normalizedMaxFileSizeMB = normalizeMaxFileSizeMB(maxFileSizeMB);
-  const maxFileSizeBytes =
-    normalizedMaxFileSizeMB !== undefined
-      ? Math.max(1, Math.floor(normalizedMaxFileSizeMB * 1024 * 1024))
-      : undefined;
-  const normalizedMaxFiles = normalizeMaxFiles(maxFiles);
-  let currentDate = getCurrentDate();
-  let currentFileIndex = 0;
-  let activeLogFilename = formatLogFilename(
-    safeFilename,
-    currentDate,
-    currentFileIndex,
+  ensureLogDirectoryExists(logDirectory);
+  const file = createRotatingFile(
+    options,
+    normalizeFilename(filename, 'log'),
+    getCurrentDate(),
   );
-  const getActiveLogPath = () => join(logDirectory, activeLogFilename);
+  const buffer = createLogBuffer(bufferSize, flushInterval, file.write);
 
-  try {
-    // Ensure log directory exists
-    ensureLogDirectoryExists(logDirectory);
-  } catch (error) {
-    console.error('Error initializing file transport:', error);
-    // Continue execution even if initialization fails
-  }
-  
-  // Create write stream
-  let stream: Writable = createLogFileStream(getActiveLogPath());
-  let currentFileSize = getFileSizeSafe(getActiveLogPath());
+  // Keep the parsed record available to Pino metadata and level filtering.
+  // Serializing it again would round integers outside the safe JS range.
+  const originalLines = new WeakMap<object, string>();
 
-  try {
-    // Clean up old files based on retentionDays/maxFiles.
-    cleanupOldFiles(
-      logDirectory,
-      safeFilename,
-      retentionDays,
-      archiveDirectory,
-      normalizedMaxFiles,
-      [activeLogFilename],
-    );
-  } catch (error) {
-    console.error('Error running initial cleanup:', error);
-  }
-
-  // Buffer for batching writes
-  let buffer: string[] = [];
-  let flushTimer: NodeJS.Timeout | null = null;
-  let flushInFlight: Promise<void> | null = null;
-
-  const rotateBySizeIfNeeded = async (entry: string): Promise<void> => {
-    if (maxFileSizeBytes === undefined) {
-      return;
-    }
-
-    const entrySize = Buffer.byteLength(entry);
-    const exceedsCurrentFileSize =
-      currentFileSize > 0 && currentFileSize + entrySize > maxFileSizeBytes;
-
-    if (exceedsCurrentFileSize) {
+  async function consume(source: AsyncIterable<PinoLogEntry>) {
+    for await (const obj of source) {
       try {
-        await closeStream(stream);
+        // Check if log should be written based on level
+        if (!shouldWriteLog(obj, level)) {
+          continue; // Skip this log entry
+        }
+
+        // Check if date has changed
+        const nextDate = getCurrentDate();
+        if (nextDate !== file.date) {
+          // Flush buffer before rotating
+          await buffer.flush();
+          await file.rotateByDate(nextDate);
+        }
+
+        const line = originalLines.get(obj) ?? JSON.stringify(obj);
+        const pending = buffer.push(line + '\n');
+        if (pending) {
+          await pending;
+        }
       } catch (error) {
-        console.error('Error rotating log file by size:', error);
+        console.error('Error processing log entry:', error);
+        // Continue processing other log entries
       }
-
-      currentFileIndex += 1;
-      activeLogFilename = formatLogFilename(
-        safeFilename,
-        currentDate,
-        currentFileIndex,
-      );
-
-      stream = createLogFileStream(getActiveLogPath());
-      currentFileSize = getFileSizeSafe(getActiveLogPath());
-
-      if (cleanupOnRotation) {
-        cleanupOldFiles(
-          logDirectory,
-          safeFilename,
-          retentionDays,
-          archiveDirectory,
-          normalizedMaxFiles,
-          [activeLogFilename],
-        );
-      }
-    } else if (currentFileSize === 0 && entrySize > maxFileSizeBytes) {
-      console.warn(
-        'Log entry exceeds maxFileSizeMB and will be written as a single chunk.',
-      );
     }
-  };
+  }
 
-  const flushCurrentBuffer = async (currentBuffer: string[]) => {
-    if (currentBuffer.length === 0) {
-      return;
-    }
-
-    if (maxFileSizeBytes === undefined) {
-      await flushBuffer(currentBuffer, stream);
-      return;
-    }
-
-    for (const entry of currentBuffer) {
-      await rotateBySizeIfNeeded(entry);
-      await writeToStream(stream, entry);
-      currentFileSize += Buffer.byteLength(entry);
-    }
-  };
-
-  // Function to flush buffer to stream
-  const handleFlushBuffer = async () => {
-    // Clear timer
-    if (flushTimer) {
-      clearTimeout(flushTimer);
-      flushTimer = null;
-    }
-
-    if (!flushInFlight) {
-      flushInFlight = (async () => {
-        while (buffer.length > 0) {
-          const currentBuffer = buffer;
-          buffer = [];
-          await flushCurrentBuffer(currentBuffer);
-        }
-      })().finally(() => {
-        flushInFlight = null;
-      });
-    }
-
-    await flushInFlight;
-  };
-
-  // Function to schedule buffer flush
-  const handleScheduleFlush = () => {
-    flushTimer = scheduleFlush(flushTimer, () => {
-      void handleFlushBuffer();
-    }, flushInterval);
-  };
-
-  return build(
-    async function (source) {
-      for await (const obj of source as AsyncIterable<PinoLogEntry>) {
-        try {
-          // Check if log should be written based on level
-          if (!shouldWriteLog(obj, level)) {
-            continue; // Skip this log entry
-          }
-
-          // Check if date has changed
-          const nextDate = getCurrentDate();
-          if (nextDate !== currentDate) {
-            // Flush buffer before rotating
-            await handleFlushBuffer();
-
-            currentFileIndex = 0;
-            const nextActiveFilename = formatLogFilename(
-              safeFilename,
-              nextDate,
-              currentFileIndex,
-            );
-
-            // Rotate log file
-            stream = await rotateLogFile(
-              stream,
-              logDirectory,
-              safeFilename,
-              nextDate,
-              retentionDays,
-              archiveFormat,
-              compressionLevel,
-              archiveDirectory,
-              cleanupOnRotation,
-              archiveOnRotation,
-              normalizedMaxFiles,
-            );
-            currentDate = nextDate;
-            activeLogFilename = nextActiveFilename;
-            currentFileSize = getFileSizeSafe(getActiveLogPath());
-          }
-
-          // Add log entry to buffer
-          buffer.push(JSON.stringify(obj) + '\n');
-
-          // Flush buffer if it reaches bufferSize
-          if (buffer.length >= bufferSize) {
-            await handleFlushBuffer();
-          } else {
-            // Schedule flush if not already scheduled
-            handleScheduleFlush();
-          }
-        } catch (error) {
-          console.error('Error processing log entry:', error);
-          // Continue processing other log entries
-        }
-      }
-
-      // Flush remaining buffer when source ends
-      await handleFlushBuffer();
+  let processing: Promise<void>;
+  const transport = build(
+    (source) => {
+      processing = consume(source);
+      return processing;
     },
     {
+      parseLine(line) {
+        const record: unknown = JSON.parse(line);
+        if (record !== null && typeof record === 'object') {
+          originalLines.set(record, line);
+        }
+        return record;
+      },
       async close() {
         try {
-          // Flush any remaining buffer
-          await handleFlushBuffer();
+          // The last entry can still be rotating when the input emits end.
+          if (transport.readableEnded) {
+            await processing;
+          }
+          await buffer.flush();
 
-          await closeStream(stream);
-
-          // Archive all log files in the directory
-          await archiveLogFiles(
-            logDirectory,
-            safeFilename,
-            currentDate,
-            archiveFormat,
-            compressionLevel,
-            archiveDirectory,
-            activeLogFilename,
-          );
+          await file.close();
         } catch (error) {
           console.error('Error closing transport:', error);
         }
       },
     },
   );
+  return transport;
 }
+
+export default fileTransport;
 
 function normalizeFilename(filename: string, fallback: string): string {
   const base = basename(filename);
@@ -355,68 +196,11 @@ function normalizeFilename(filename: string, fallback: string): string {
   }
 
   if (base !== filename) {
-    console.warn('Filename contains path separators, using basename:', filename);
+    console.warn(
+      'Filename contains path separators, using basename:',
+      filename,
+    );
   }
 
   return base;
-}
-
-function formatLogFilename(
-  filename: string,
-  currentDate: string,
-  index: number,
-): string {
-  if (index <= 0) {
-    return `${filename}-${currentDate}.log`;
-  }
-
-  return `${filename}-${currentDate}-${index}.log`;
-}
-
-function getFileSizeSafe(filePath: string): number {
-  try {
-    return statSync(filePath).size;
-  } catch {
-    return 0;
-  }
-}
-
-function normalizeMaxFileSizeMB(value: number | undefined): number | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-
-  if (!Number.isFinite(value) || value <= 0) {
-    console.warn('Invalid maxFileSizeMB value, size rotation disabled:', value);
-    return undefined;
-  }
-
-  return value;
-}
-
-function normalizeMaxFiles(value: number | undefined): number | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-
-  if (!Number.isFinite(value) || value < 1) {
-    console.warn('Invalid maxFiles value, max files cleanup disabled:', value);
-    return undefined;
-  }
-
-  return Math.floor(value);
-}
-
-async function writeToStream(stream: Writable, value: string): Promise<void> {
-  const shouldDrain = !stream.write(value);
-  if (shouldDrain) {
-    await once(stream, 'drain');
-  }
-}
-
-async function closeStream(stream: Writable): Promise<void> {
-  stream.end();
-  await new Promise((resolve) => {
-    stream.once('finish', () => resolve(undefined));
-  });
 }

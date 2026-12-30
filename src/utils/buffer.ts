@@ -1,49 +1,46 @@
-import { once } from 'events';
-import { Writable } from 'stream';
+/** A single writer drains entries in order, including arrivals during I/O. */
+export function createLogBuffer(
+  bufferSize: number,
+  flushInterval: number,
+  write: (entries: string[]) => Promise<void>,
+) {
+  let entries: string[] = [];
+  let timer: NodeJS.Timeout | undefined;
+  let writing: Promise<void> | undefined;
 
-/**
- * Flushes the buffer to the stream, respecting backpressure
- *
- * @param buffer - Buffer containing log entries
- * @param stream - Write stream to flush to
- */
-export async function flushBuffer(
-  buffer: string[],
-  stream: Writable,
-): Promise<void> {
-  if (buffer.length > 0) {
+  async function drain() {
     try {
-      const data = buffer.join('');
-
-      const toDrain = !stream.write(data);
-      // If the stream needs to drain, wait for it
-      if (toDrain) {
-        await once(stream, 'drain');
+      while (entries.length > 0) {
+        const batch = entries;
+        entries = [];
+        await write(batch);
       }
-    } catch (error) {
-      console.error('Error writing buffer to stream:', error);
+    } finally {
+      writing = undefined;
     }
   }
-}
 
-/**
- * Schedules buffer flush with timeout
- *
- * @param flushTimer - Current flush timer
- * @param flushBuffer - Function to flush buffer
- * @param flushInterval - Flush interval in milliseconds
- * @returns New flush timer
- */
-export function scheduleFlush(
-  flushTimer: NodeJS.Timeout | null,
-  flushBuffer: () => void,
-  flushInterval: number
-): NodeJS.Timeout {
-  if (flushTimer) {
-    clearTimeout(flushTimer);
+  function flush() {
+    clearTimeout(timer);
+    timer = undefined;
+    if (!writing && entries.length > 0) {
+      writing = drain();
+    }
+    return writing;
   }
 
-  return setTimeout(() => {
-    flushBuffer();
-  }, flushInterval);
+  function push(entry: string) {
+    entries.push(entry);
+    if (entries.length >= bufferSize) {
+      return flush();
+    }
+    if (!timer && !writing) {
+      timer = setTimeout(() => {
+        flush()?.catch((error) => console.error('Error flushing logs:', error));
+      }, flushInterval);
+    }
+    return undefined;
+  }
+
+  return { push, flush };
 }

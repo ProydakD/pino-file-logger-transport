@@ -100,6 +100,9 @@ const transport = pino.transport({
 
     // Optional: Maximum managed files per directory (disabled by default, since 2.1.0)
     maxFiles: 100,
+
+    // Optional: Combined budget for this logger's files and archives in MiB
+    maxTotalSizeMB: 1024,
   },
 });
 

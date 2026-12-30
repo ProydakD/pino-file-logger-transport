@@ -1,19 +1,22 @@
-import { createWriteStream, existsSync, readdirSync, unlinkSync } from 'fs';
-import { join } from 'path';
+import { randomUUID } from 'crypto';
+import {
+  constants,
+  createReadStream,
+  existsSync,
+  type Stats,
+  type WriteStream,
+} from 'fs';
+import { copyFile, link, lstat, mkdir, open, unlink } from 'fs/promises';
+import { Duplex } from 'stream';
+import { pipeline } from 'stream/promises';
+import { basename, join } from 'path';
+import { createGzip } from 'zlib';
+import { pack } from 'tar-stream';
 import archiver from 'archiver';
 import type { ArchiveFormat } from '../types';
-import { ensureLogDirectoryExists } from './file-system';
+import { listManagedFiles } from './managed-files';
 
-/**
- * Archives all log files in the directory except the current one
- *
- * @param logDirectory - Directory containing log files
- * @param filename - Base filename for log files
- * @param currentDate - Current date in YYYY-MM-DD format
- * @param archiveFormat - Archive format (zip, gzip, tar, none)
- * @param compressionLevel - Compression level (0-9)
- * @param archiveDirectory - Directory for storing archives
- */
+/** Archive closed segments one at a time so a single failure stays local. */
 export async function archiveLogFiles(
   logDirectory: string,
   filename: string,
@@ -24,150 +27,149 @@ export async function archiveLogFiles(
   activeLogFilename?: string,
 ): Promise<void> {
   try {
-    // Check if log directory exists
-    if (!existsSync(logDirectory)) {
-      console.warn(`Log directory does not exist: ${logDirectory}`);
+    if (archiveFormat === 'none' || !existsSync(logDirectory)) {
       return;
     }
 
-    // Get all files in log directory
-    const files = readdirSync(logDirectory);
+    for (const { name } of listManagedFiles(logDirectory, filename)) {
+      if (
+        !name.endsWith('.log') ||
+        name === `${filename}-${currentDate}.log` ||
+        name === activeLogFilename
+      ) {
+        continue;
+      }
 
-    // Filter files that match our pattern and are log files
-    const logFiles = files.filter(
-      (file) =>
-        file.startsWith(filename) &&
-        file.endsWith('.log') &&
-        file !== `${filename}-${currentDate}.log` && // Don't archive current file
-        file !== activeLogFilename, // Don't archive active indexed file
-    );
-
-    // Archive each log file
-    for (const logFile of logFiles) {
-      await archiveSingleLogFile(logDirectory, logFile, archiveFormat, compressionLevel, archiveDirectory);
+      await archiveSingleLogFile(
+        logDirectory,
+        name,
+        archiveFormat,
+        compressionLevel,
+        archiveDirectory || logDirectory,
+      );
     }
   } catch (error) {
     console.error('Error archiving log files:', error);
   }
 }
 
-/**
- * Archives a single log file
- *
- * @param logDirectory - Directory containing log files
- * @param logFile - Name of the log file to archive
- * @param archiveFormat - Archive format (zip, gzip, tar, none)
- * @param compressionLevel - Compression level (0-9)
- * @param archiveDirectory - Directory for storing archives
- */
-async function archiveSingleLogFile(
-  logDirectory: string,
-  logFile: string,
-  archiveFormat: ArchiveFormat = 'zip',
-  compressionLevel: number = 6,
-  archiveDirectory?: string,
-): Promise<void> {
-  // If archive format is 'none', skip archiving and keep the file
-  if (archiveFormat === 'none') {
-    return;
-  }
+type CompressionFormat = Exclude<ArchiveFormat, 'none'>;
 
-  const logFilePath = join(logDirectory, logFile);
-  
-  // Determine archive directory and path
-  const targetArchiveDirectory = archiveDirectory || logDirectory;
-  const archiveExtension = getArchiveExtension(archiveFormat);
-  const archivePath = join(targetArchiveDirectory, logFile.replace(/\.log$/, archiveExtension));
+const extensions = { zip: '.zip', gzip: '.tar.gz', tar: '.tar' };
 
+function createTarStream(name: string, stats: Stats) {
+  const archive = pack();
+  const entry = archive.entry({
+    name,
+    size: stats.size,
+    mtime: stats.mtime,
+    mode: stats.mode & 0o777,
+  });
+  entry.once('finish', () => archive.finalize());
+  // Both ends must participate in pipeline so a failed write also closes the entry.
+  return Duplex.from({ writable: entry, readable: archive });
+}
+
+async function publishArchive(staging: string, destination: string) {
   try {
-    // Ensure archive directory exists
-    ensureLogDirectoryExists(targetArchiveDirectory);
-    
-    // Create archive based on format
-    const output = createWriteStream(archivePath);
-    let archive: archiver.Archiver;
-
-    switch (archiveFormat) {
-      case 'zip':
-        archive = archiver('zip', {
-          zlib: { level: compressionLevel },
-        });
-        break;
-      case 'gzip':
-        archive = archiver('tar', {
-          gzip: true,
-          gzipOptions: { level: compressionLevel },
-        });
-        break;
-      case 'tar':
-        archive = archiver('tar', {
-          zlib: { level: compressionLevel > 0 ? compressionLevel : 0 },
-        });
-        break;
-      default:
-        throw new Error(`Unsupported archive format: ${archiveFormat}`);
-    }
-
-    // Wait for archive output to finish before removing the source file.
-    const outputFinished = new Promise<void>((resolve) => {
-      output.once('close', resolve);
-      output.once('finish', resolve);
-    });
-
-    // Surface any archive/output errors (warnings are only ignored for ENOENT).
-    const errorPromise = new Promise<never>((_resolve, reject) => {
-      output.once('error', reject);
-      archive.once('error', reject);
-      archive.once('warning', (warning) => {
-        const error = warning as NodeJS.ErrnoException;
-        if (error.code === 'ENOENT') {
-          console.warn('Archive warning:', warning);
-          return;
-        }
-        reject(warning);
-      });
-    });
-
-    // Pipe archive data to the file
-    archive.pipe(output);
-
-    // Append file to archive
-    archive.file(logFilePath, { name: logFile });
-
-    await Promise.race([
-      errorPromise,
-      (async () => {
-        await archive.finalize();
-        await outputFinished;
-      })(),
-    ]);
-
-    // Remove original file after archiving
-    try {
-      unlinkSync(logFilePath);
-    } catch (unlinkError) {
-      console.error(
-        'Error removing original file after archiving:',
-        unlinkError,
-      );
-    }
+    await link(staging, destination);
   } catch (error) {
-    console.error(`Error archiving file ${logFile}:`, error);
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'ENOSYS') {
+      throw error;
+    }
+    // Volumes without hard links can still guarantee no overwrites.
+    await copyFile(staging, destination, constants.COPYFILE_EXCL);
   }
 }
 
-/**
- * Gets the archive file extension based on format
- *
- * @param archiveFormat - Archive format
- * @returns Archive file extension
- */
-function getArchiveExtension(archiveFormat: ArchiveFormat): string {
-  switch (archiveFormat) {
-    case 'zip': return '.zip';
-    case 'gzip': return '.tar.gz';
-    case 'tar': return '.tar';
-    case 'none': return '';
-    default: return '.zip';
+async function writeArchive(
+  format: CompressionFormat,
+  level: number,
+  output: WriteStream,
+  source: string,
+  stats: Stats,
+) {
+  const name = basename(source);
+  const input = createReadStream(source);
+  if (format !== 'zip') {
+    const tar = createTarStream(name, stats);
+    if (format === 'gzip') {
+      return pipeline(input, tar, createGzip({ level }), output);
+    }
+    return pipeline(input, tar, output);
+  }
+
+  const archive = archiver('zip', { zlib: { level } });
+  const writing = pipeline(archive, output);
+  input.on('error', (error) => archive.destroy(error));
+  archive.on('warning', (error) => archive.destroy(error));
+  try {
+    archive.append(input, { name, stats, date: stats.mtime });
+    await Promise.all([archive.finalize(), writing]);
+  } finally {
+    input.destroy();
+    archive.destroy();
+    // A rejected finalize can precede the output file closing.
+    await writing;
+  }
+}
+
+export async function archiveSingleLogFile(
+  logDirectory: string,
+  logFile: string,
+  format: CompressionFormat,
+  level: number,
+  archiveDirectory: string,
+): Promise<void> {
+  const source = join(logDirectory, logFile);
+  const target = join(
+    archiveDirectory,
+    logFile.replace(/\.log$/, extensions[format]),
+  );
+  const staging = join(archiveDirectory, `.pino-${randomUUID()}.part`);
+
+  try {
+    const stats = await lstat(source);
+    if (!stats.isFile()) {
+      return;
+    }
+
+    if (format !== 'zip' && format !== 'gzip' && format !== 'tar') {
+      throw new Error(`Unsupported archive format: ${format}`);
+    }
+    // ZIP creates its compressor asynchronously, outside this try/catch.
+    if (
+      format !== 'tar' &&
+      (!Number.isInteger(level) || level < -1 || level > 9)
+    ) {
+      throw new RangeError(`Invalid compressionLevel: ${level}`);
+    }
+    await mkdir(archiveDirectory, { recursive: true });
+    const handle = await open(staging, 'wx');
+    try {
+      await writeArchive(
+        format,
+        level,
+        handle.createWriteStream(),
+        source,
+        stats,
+      );
+      const latest = await lstat(source);
+      if (
+        latest.ino !== stats.ino ||
+        latest.size !== stats.size ||
+        latest.mtimeMs !== stats.mtimeMs
+      ) {
+        throw new Error('Log changed during archiving');
+      }
+
+      await publishArchive(staging, target);
+      await unlink(source);
+    } finally {
+      await unlink(staging);
+    }
+  } catch (error) {
+    console.error(`Error archiving file ${logFile}:`, error);
   }
 }

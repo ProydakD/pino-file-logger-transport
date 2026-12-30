@@ -40,5 +40,11 @@ jobs:
     - name: Run build
       run: npm run build
 
-    - name: Validate package contents
-      run: npm pack --dry-run
+    - name: Test the installed package in an isolated consumer
+      run: |
+        consumer=$(mktemp -d)
+        npm pack --ignore-scripts --pack-destination "$consumer"
+        cp tests/package-smoke.mjs tests/slow-archive.mjs "$consumer/"
+        cd "$consumer"
+        npm install --ignore-scripts --no-audit --no-fund --no-save ./*.tgz pino@${{ matrix.pino-version }}
+        node --test package-smoke.mjs
