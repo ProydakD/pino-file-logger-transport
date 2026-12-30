@@ -35,7 +35,19 @@
 
 ### `fileTransport(options: FileTransportOptions)`
 
-Создает транспорт для Pino логгера.
+Для запуска в worker передайте `target: 'pino-file-logger-transport'` в `pino.transport()`. Для прямого вызова в текущем потоке загрузите фабрику удобным способом.
+
+```js
+// ES modules
+import fileTransport from 'pino-file-logger-transport';
+```
+
+```js
+// CommonJS
+const fileTransport = require('pino-file-logger-transport').default;
+```
+
+При явном завершении подпишитесь на событие `close` до вызова `transport.end()`. Дождитесь `close`, чтобы завершились запись последней пачки и архивация. Если короткий скрипт может завершиться раньше worker Pino, вызовите `transport.ref()` после события `ready` и до завершения worker.
 
 **Параметры:**
 - `options`: Объект конфигурации `FileTransportOptions`
@@ -55,9 +67,9 @@
 
 ## Внутренние функции
 
-### `rotateLogFile()`
+### `createRotatingFile()`
 
-Ротирует лог файл при смене даты.
+Управляет активным файлом и ротацией по дате и размеру.
 
 ### `archiveLogFiles()`
 

@@ -35,7 +35,19 @@ Cleanup runs at startup. With `cleanupOnRotation: true` (default), it also runs 
 
 ### `fileTransport(options: FileTransportOptions)`
 
-Creates a transport for Pino logger.
+To run in a worker, pass `target: 'pino-file-logger-transport'` to `pino.transport()`. For direct use in the current thread, load the factory with either module system.
+
+```js
+// ES modules
+import fileTransport from 'pino-file-logger-transport';
+```
+
+```js
+// CommonJS
+const fileTransport = require('pino-file-logger-transport').default;
+```
+
+When shutting down explicitly, register a listener for `close` before calling `transport.end()`. Wait for `close` to include the final batch and any archive work. In a short-lived script that relies on the Pino worker to keep Node running, call `transport.ref()` after the worker emits `ready` and before ending it.
 
 **Parameters:**
 - `options`: Configuration object `FileTransportOptions`
@@ -55,9 +67,9 @@ File opening is synchronous at startup and rotation, before cleanup. Writes are 
 
 ## Internal Functions
 
-### `rotateLogFile()`
+### `createRotatingFile()`
 
-Rotates log file when date changes.
+Manages the active file and rotation by date and size.
 
 ### `archiveLogFiles()`
 

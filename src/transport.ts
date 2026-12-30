@@ -105,7 +105,7 @@ export interface FileTransportOptions {
  * @param options - Configuration options for the transport
  * @returns A writable stream that can be used as a Pino transport
  */
-export default function fileTransport(options: FileTransportOptions) {
+export function fileTransport(options: FileTransportOptions) {
   const {
     logDirectory,
     filename = 'log',
@@ -185,6 +185,8 @@ export default function fileTransport(options: FileTransportOptions) {
   );
   return transport;
 }
+
+export default fileTransport;
 
 function normalizeFilename(filename: string, fallback: string): string {
   const base = basename(filename);
