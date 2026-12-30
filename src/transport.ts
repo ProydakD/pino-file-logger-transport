@@ -9,7 +9,7 @@ import build from 'pino-abstract-transport';
 
 import type { ArchiveFormat, LogLevel } from './types';
 import { archiveLogFiles } from './utils/archiver';
-import { scheduleFlush } from './utils/buffer';
+import { createLogBuffer } from './utils/buffer';
 import { cleanupOldFiles } from './utils/file-cleanup';
 import {
   createLogFileStream,
@@ -45,7 +45,7 @@ export interface FileTransportOptions {
   bufferSize?: number;
 
   /**
-   * Flush interval in milliseconds
+   * Milliseconds from the first buffered entry until a flush is scheduled
    * @default 1000
    */
   flushInterval?: number;
@@ -158,11 +158,6 @@ export default function fileTransport(options: FileTransportOptions) {
     );
   }
 
-  // Buffer for batching writes
-  let buffer: string[] = [];
-  let flushTimer: NodeJS.Timeout | null = null;
-  let flushInFlight: Promise<void> | null = null;
-
   const rotateBySize = async () => {
     await stream.close();
     currentFileIndex += 1;
@@ -188,10 +183,6 @@ export default function fileTransport(options: FileTransportOptions) {
   };
 
   const flushCurrentBuffer = async (currentBuffer: string[]) => {
-    if (currentBuffer.length === 0) {
-      return;
-    }
-
     if (maxFileSizeBytes === undefined) {
       await stream.write(currentBuffer.join(''));
       return;
@@ -218,39 +209,7 @@ export default function fileTransport(options: FileTransportOptions) {
     await stream.write(batch);
   };
 
-  // Function to flush buffer to stream
-  const handleFlushBuffer = async () => {
-    // Clear timer
-    if (flushTimer) {
-      clearTimeout(flushTimer);
-      flushTimer = null;
-    }
-
-    if (!flushInFlight) {
-      flushInFlight = (async () => {
-        while (buffer.length > 0) {
-          const currentBuffer = buffer;
-          buffer = [];
-          await flushCurrentBuffer(currentBuffer);
-        }
-      })().finally(() => {
-        flushInFlight = null;
-      });
-    }
-
-    await flushInFlight;
-  };
-
-  // Function to schedule buffer flush
-  const handleScheduleFlush = () => {
-    flushTimer = scheduleFlush(
-      flushTimer,
-      () => {
-        void handleFlushBuffer();
-      },
-      flushInterval,
-    );
-  };
+  const buffer = createLogBuffer(bufferSize, flushInterval, flushCurrentBuffer);
 
   async function consume(source: AsyncIterable<PinoLogEntry>) {
     for await (const obj of source) {
@@ -264,7 +223,7 @@ export default function fileTransport(options: FileTransportOptions) {
         const nextDate = getCurrentDate();
         if (nextDate !== currentDate) {
           // Flush buffer before rotating
-          await handleFlushBuffer();
+          await buffer.flush();
 
           currentFileIndex = getInitialIndex(nextDate);
           const nextActiveFilename = formatLogFilename(
@@ -292,15 +251,9 @@ export default function fileTransport(options: FileTransportOptions) {
           currentFileSize = stream.initialSize;
         }
 
-        // Add log entry to buffer
-        buffer.push(JSON.stringify(obj) + '\n');
-
-        // Flush buffer if it reaches bufferSize
-        if (buffer.length >= bufferSize) {
-          await handleFlushBuffer();
-        } else {
-          // Schedule flush if not already scheduled
-          handleScheduleFlush();
+        const pending = buffer.push(JSON.stringify(obj) + '\n');
+        if (pending) {
+          await pending;
         }
       } catch (error) {
         console.error('Error processing log entry:', error);
@@ -322,7 +275,7 @@ export default function fileTransport(options: FileTransportOptions) {
           if (transport.readableEnded) {
             await processing;
           }
-          await handleFlushBuffer();
+          await buffer.flush();
 
           if (!stream.isOpen) {
             return;

@@ -14,7 +14,7 @@ Interface for transport configuration options.
 | `filename` | `string` | `'log'` | Base filename for logs (without extension) |
 | `retentionDays` | `number` | `7` | Number of days to retain logs |
 | `bufferSize` | `number` | `100` | Buffer size for batch log writing |
-| `flushInterval` | `number` | `1000` | Buffer flush interval in milliseconds |
+| `flushInterval` | `number` | `1000` | Time in ms from the first queued record until a flush starts. A full buffer flushes earlier. Records arriving during a write wait for it to finish. |
 | `level` | `'fatal' \| 'error' \| 'warn' \| 'info' \| 'debug' \| 'trace' \| 'silent'` | `'info'` | Minimum log level to write |
 | `archiveFormat` | `'zip' \| 'gzip' \| 'tar' \| 'none'` | `'zip'` | Archive format for old logs |
 | `compressionLevel` | `number` | `6` | Archive compression level (0-9) |
