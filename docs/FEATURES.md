@@ -81,7 +81,7 @@ const transport = pino.transport({
 
 ### When Archiving Occurs
 1. When transport closes (default)
-2. When log rotation occurs (optional, via `archiveOnRotation: true`)
+2. With `archiveOnRotation: true`, on date changes and as each size-limited segment closes. Compression runs before cleanup, so a separate archive directory can retain a segment even with `maxFiles: 1`.
 
 ## Log Level Filtering
 

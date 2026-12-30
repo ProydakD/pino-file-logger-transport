@@ -20,7 +20,7 @@ Interface for transport configuration options.
 | `compressionLevel` | `number` | `6` | Archive compression level (0-9) |
 | `archiveDirectory` | `string` | same as `logDirectory` | Directory for storing archives |
 | `cleanupOnRotation` | `boolean` | `true` | Clean up old files on rotation |
-| `archiveOnRotation` | `boolean` | `false` | Archive files on rotation |
+| `archiveOnRotation` | `boolean` | `false` | Archive the closed segment on size rotation and older logs on date rotation, before cleanup |
 | `maxFileSizeMB` | `number` | disabled | Rotate current day file when size limit is reached (since `2.1.0`) |
 | `maxFiles` | `number` | disabled | Maximum managed files per directory (since `2.1.0`) |
 
@@ -35,6 +35,8 @@ Creates a transport for Pino logger.
 
 **Returns:**
 - `Writable` stream that can be used as a transport for Pino
+
+When `archiveOnRotation` is enabled, compression completes before the next batch is written. With separate directories, `maxFiles` applies independently to each after archiving. By default, closing the transport also archives old logs and reapplies the count limit. Disable compression with `archiveFormat: 'none'`.
 
 ### File errors
 

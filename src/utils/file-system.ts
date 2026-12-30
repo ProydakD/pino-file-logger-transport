@@ -95,5 +95,3 @@ export function createLogFileStream(logFilePath: string) {
     close,
   };
 }
-
-export type LogFileStream = ReturnType<typeof createLogFileStream>;

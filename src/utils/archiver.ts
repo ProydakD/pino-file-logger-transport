@@ -102,7 +102,7 @@ async function writeArchive(
   }
 }
 
-async function archiveSingleLogFile(
+export async function archiveSingleLogFile(
   logDirectory: string,
   logFile: string,
   format: CompressionFormat,

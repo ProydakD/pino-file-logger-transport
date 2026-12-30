@@ -4,21 +4,14 @@
  * A transport for Pino that writes logs to files with rotation and archiving capabilities.
  */
 
-import { basename, join } from 'path';
+import { basename } from 'path';
 import build from 'pino-abstract-transport';
 
 import type { ArchiveFormat, LogLevel } from './types';
-import { archiveLogFiles } from './utils/archiver';
 import { createLogBuffer } from './utils/buffer';
-import { cleanupOldFiles } from './utils/file-cleanup';
-import {
-  createLogFileStream,
-  ensureLogDirectoryExists,
-  getCurrentDate,
-} from './utils/file-system';
+import { ensureLogDirectoryExists, getCurrentDate } from './utils/file-system';
 import { PinoLogEntry, shouldWriteLog } from './utils/level-filter';
-import { findSegmentIndex } from './utils/managed-files';
-import { rotateLogFile } from './utils/file-rotation';
+import { createRotatingFile } from './utils/file-rotation';
 
 export interface FileTransportOptions {
   /**
@@ -75,13 +68,13 @@ export interface FileTransportOptions {
   archiveDirectory?: string;
 
   /**
-   * Whether to perform cleanup and archiving on date rotation
+   * Whether to clean up after rotation
    * @default true
    */
   cleanupOnRotation?: boolean;
 
   /**
-   * Whether to archive files on date rotation
+   * Whether to archive files on date or size rotation
    * @default false
    */
   archiveOnRotation?: boolean;
@@ -109,107 +102,18 @@ export default function fileTransport(options: FileTransportOptions) {
   const {
     logDirectory,
     filename = 'log',
-    retentionDays = 7,
     bufferSize = 100,
     flushInterval = 1000,
     level = 'info',
-    archiveFormat = 'zip',
-    compressionLevel = 6,
-    archiveDirectory,
-    cleanupOnRotation = true,
-    archiveOnRotation = false,
-    maxFileSizeMB,
-    maxFiles,
   } = options;
 
-  const safeFilename = normalizeFilename(filename, 'log');
-  const normalizedMaxFileSizeMB = normalizeMaxFileSizeMB(maxFileSizeMB);
-  const maxFileSizeBytes =
-    normalizedMaxFileSizeMB !== undefined
-      ? Math.max(1, Math.floor(normalizedMaxFileSizeMB * 1024 * 1024))
-      : undefined;
-  const normalizedMaxFiles = normalizeMaxFiles(maxFiles);
   ensureLogDirectoryExists(logDirectory);
-  const getInitialIndex = (date: string) =>
-    maxFileSizeBytes === undefined
-      ? 0
-      : findSegmentIndex(logDirectory, safeFilename, date, archiveDirectory);
-
-  let currentDate = getCurrentDate();
-  let currentFileIndex = getInitialIndex(currentDate);
-  let activeLogFilename = formatLogFilename(
-    safeFilename,
-    currentDate,
-    currentFileIndex,
+  const file = createRotatingFile(
+    options,
+    normalizeFilename(filename, 'log'),
+    getCurrentDate(),
   );
-  const getActiveLogPath = () => join(logDirectory, activeLogFilename);
-
-  let stream = createLogFileStream(getActiveLogPath());
-  let currentFileSize = stream.initialSize;
-
-  if (stream.isOpen) {
-    cleanupOldFiles(
-      logDirectory,
-      safeFilename,
-      retentionDays,
-      archiveDirectory,
-      normalizedMaxFiles,
-      [activeLogFilename],
-    );
-  }
-
-  const rotateBySize = async () => {
-    await stream.close();
-    currentFileIndex += 1;
-    activeLogFilename = formatLogFilename(
-      safeFilename,
-      currentDate,
-      currentFileIndex,
-    );
-
-    stream = createLogFileStream(getActiveLogPath());
-    currentFileSize = stream.initialSize;
-
-    if (stream.isOpen && cleanupOnRotation) {
-      cleanupOldFiles(
-        logDirectory,
-        safeFilename,
-        retentionDays,
-        archiveDirectory,
-        normalizedMaxFiles,
-        [activeLogFilename],
-      );
-    }
-  };
-
-  const flushCurrentBuffer = async (currentBuffer: string[]) => {
-    if (maxFileSizeBytes === undefined) {
-      await stream.write(currentBuffer.join(''));
-      return;
-    }
-
-    let batch = '';
-    for (const entry of currentBuffer) {
-      const bytes = Buffer.byteLength(entry);
-      if (currentFileSize > 0 && currentFileSize + bytes > maxFileSizeBytes) {
-        if (batch) {
-          await stream.write(batch);
-          batch = '';
-        }
-        await rotateBySize();
-      }
-      if (bytes > maxFileSizeBytes) {
-        console.warn(
-          'Log entry exceeds maxFileSizeMB and will be written as a single chunk.',
-        );
-      }
-      batch += entry;
-      currentFileSize += bytes;
-    }
-    await stream.write(batch);
-  };
-
-  const buffer = createLogBuffer(bufferSize, flushInterval, flushCurrentBuffer);
+  const buffer = createLogBuffer(bufferSize, flushInterval, file.write);
 
   async function consume(source: AsyncIterable<PinoLogEntry>) {
     for await (const obj of source) {
@@ -221,34 +125,10 @@ export default function fileTransport(options: FileTransportOptions) {
 
         // Check if date has changed
         const nextDate = getCurrentDate();
-        if (nextDate !== currentDate) {
+        if (nextDate !== file.date) {
           // Flush buffer before rotating
           await buffer.flush();
-
-          currentFileIndex = getInitialIndex(nextDate);
-          const nextActiveFilename = formatLogFilename(
-            safeFilename,
-            nextDate,
-            currentFileIndex,
-          );
-
-          // Rotate log file
-          stream = await rotateLogFile(
-            stream,
-            logDirectory,
-            safeFilename,
-            { date: nextDate, name: nextActiveFilename },
-            retentionDays,
-            archiveFormat,
-            compressionLevel,
-            archiveDirectory,
-            cleanupOnRotation,
-            archiveOnRotation,
-            normalizedMaxFiles,
-          );
-          currentDate = nextDate;
-          activeLogFilename = nextActiveFilename;
-          currentFileSize = stream.initialSize;
+          await file.rotateByDate(nextDate);
         }
 
         const pending = buffer.push(JSON.stringify(obj) + '\n');
@@ -277,21 +157,7 @@ export default function fileTransport(options: FileTransportOptions) {
           }
           await buffer.flush();
 
-          if (!stream.isOpen) {
-            return;
-          }
-          await stream.close();
-
-          // Archive all log files in the directory
-          await archiveLogFiles(
-            logDirectory,
-            safeFilename,
-            currentDate,
-            archiveFormat,
-            compressionLevel,
-            archiveDirectory,
-            activeLogFilename,
-          );
+          await file.close();
         } catch (error) {
           console.error('Error closing transport:', error);
         }
@@ -316,42 +182,4 @@ function normalizeFilename(filename: string, fallback: string): string {
   }
 
   return base;
-}
-
-function formatLogFilename(
-  filename: string,
-  currentDate: string,
-  index: number,
-): string {
-  if (index <= 0) {
-    return `${filename}-${currentDate}.log`;
-  }
-
-  return `${filename}-${currentDate}-${index}.log`;
-}
-
-function normalizeMaxFileSizeMB(value: number | undefined): number | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-
-  if (!Number.isFinite(value) || value <= 0) {
-    console.warn('Invalid maxFileSizeMB value, size rotation disabled:', value);
-    return undefined;
-  }
-
-  return value;
-}
-
-function normalizeMaxFiles(value: number | undefined): number | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-
-  if (!Number.isFinite(value) || value < 1) {
-    console.warn('Invalid maxFiles value, max files cleanup disabled:', value);
-    return undefined;
-  }
-
-  return Math.floor(value);
 }
