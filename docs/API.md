@@ -36,6 +36,10 @@ Creates a transport for Pino logger.
 **Returns:**
 - `Writable` stream that can be used as a transport for Pino
 
+### File errors
+
+File opening is synchronous at startup and rotation, before cleanup. Writes are asynchronous. If opening or writing fails, the affected batch and subsequent batches for that segment go to stderr with the `FALLBACK:` prefix. A partial write may also leave a prefix in the log file. Rotation attempts to open the next file normally.
+
 ## Internal Functions
 
 ### `rotateLogFile()`

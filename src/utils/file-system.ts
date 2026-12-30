@@ -1,5 +1,5 @@
-import { mkdirSync, existsSync } from 'fs';
-import { Writable } from 'stream';
+import { once } from 'events';
+import { mkdirSync, existsSync, openSync, closeSync, fstatSync } from 'fs';
 import SonicBoom from 'sonic-boom';
 
 /**
@@ -28,37 +28,72 @@ export function getCurrentDate(): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
-/**
- * Creates a write stream for the log file
- *
- * @param logFilePath - Path to the log file
- * @returns Write stream or fallback stderr stream
- */
-export function createLogFileStream(logFilePath: string): Writable {
+function openDestination(path: string) {
+  // Startup cleanup is synchronous. Reserve a slot only after opening the file.
+  const fd = openSync(path, 'a');
   try {
-    const stream = new SonicBoom({ dest: logFilePath, append: true });
-    
-    // Handle stream errors
-    stream.on('error', (error) => {
-      console.error('Error in write stream:', error);
-    });
-    
-    return stream as unknown as Writable;
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) {
+      throw new Error(`Expected a regular log file: ${path}`);
+    }
+    return { stream: new SonicBoom({ fd }), size: stats.size };
   } catch (error) {
-    console.error('Error creating write stream:', error);
-    // Create a dummy stream that writes to stderr as fallback
-    const fallbackStream = new Writable({
-      write(chunk: unknown, encoding: BufferEncoding, callback: (error?: Error | null) => void) {
-        console.error('FALLBACK:', (chunk as { toString: () => string }).toString());
-        callback();
-      },
-    });
-    
-    // Handle fallback stream errors
-    fallbackStream.on('error', (error) => {
-      console.error('Error in fallback stream:', error);
-    });
-    
-    return fallbackStream;
+    closeSync(fd);
+    throw error;
   }
 }
+
+export function createLogFileStream(logFilePath: string) {
+  let destination: SonicBoom | undefined;
+  let initialSize = 0;
+  try {
+    const opened = openDestination(logFilePath);
+    destination = opened.stream;
+    initialSize = opened.size;
+  } catch (error) {
+    console.error('Error opening log file:', error);
+  }
+
+  async function close(discard = false) {
+    const stream = destination;
+    destination = undefined;
+    if (!stream) {
+      return;
+    }
+    try {
+      const closed = once(stream, 'close');
+      if (discard) {
+        stream.destroy();
+      } else {
+        stream.end();
+      }
+      await closed;
+    } catch (error) {
+      console.error('Error closing log file:', error);
+    }
+  }
+
+  return {
+    initialSize,
+    get isOpen() {
+      return destination !== undefined;
+    },
+    async write(chunk: string) {
+      if (destination) {
+        try {
+          destination.write(chunk);
+          // Keep this batch available until the async write succeeds.
+          await once(destination, 'drain');
+          return;
+        } catch (error) {
+          console.error('Error writing log file:', error);
+          await close(true);
+        }
+      }
+      console.error('FALLBACK:', chunk);
+    },
+    close,
+  };
+}
+
+export type LogFileStream = ReturnType<typeof createLogFileStream>;

@@ -4,15 +4,12 @@
  * A transport for Pino that writes logs to files with rotation and archiving capabilities.
  */
 
-import { statSync } from 'fs';
-import { once } from 'events';
 import { basename, join } from 'path';
-import { Writable } from 'stream';
 import build from 'pino-abstract-transport';
 
 import type { ArchiveFormat, LogLevel } from './types';
 import { archiveLogFiles } from './utils/archiver';
-import { flushBuffer, scheduleFlush } from './utils/buffer';
+import { scheduleFlush } from './utils/buffer';
 import { cleanupOldFiles } from './utils/file-cleanup';
 import {
   createLogFileStream,
@@ -147,11 +144,10 @@ export default function fileTransport(options: FileTransportOptions) {
   );
   const getActiveLogPath = () => join(logDirectory, activeLogFilename);
 
-  let stream: Writable = createLogFileStream(getActiveLogPath());
-  let currentFileSize = getFileSizeSafe(getActiveLogPath());
+  let stream = createLogFileStream(getActiveLogPath());
+  let currentFileSize = stream.initialSize;
 
-  try {
-    // Clean up old files based on retentionDays/maxFiles.
+  if (stream.isOpen) {
     cleanupOldFiles(
       logDirectory,
       safeFilename,
@@ -160,8 +156,6 @@ export default function fileTransport(options: FileTransportOptions) {
       normalizedMaxFiles,
       [activeLogFilename],
     );
-  } catch (error) {
-    console.error('Error running initial cleanup:', error);
   }
 
   // Buffer for batching writes
@@ -179,12 +173,7 @@ export default function fileTransport(options: FileTransportOptions) {
       currentFileSize > 0 && currentFileSize + entrySize > maxFileSizeBytes;
 
     if (exceedsCurrentFileSize) {
-      try {
-        await closeStream(stream);
-      } catch (error) {
-        console.error('Error rotating log file by size:', error);
-      }
-
+      await stream.close();
       currentFileIndex += 1;
       activeLogFilename = formatLogFilename(
         safeFilename,
@@ -193,9 +182,9 @@ export default function fileTransport(options: FileTransportOptions) {
       );
 
       stream = createLogFileStream(getActiveLogPath());
-      currentFileSize = getFileSizeSafe(getActiveLogPath());
+      currentFileSize = stream.initialSize;
 
-      if (cleanupOnRotation) {
+      if (stream.isOpen && cleanupOnRotation) {
         cleanupOldFiles(
           logDirectory,
           safeFilename,
@@ -218,13 +207,13 @@ export default function fileTransport(options: FileTransportOptions) {
     }
 
     if (maxFileSizeBytes === undefined) {
-      await flushBuffer(currentBuffer, stream);
+      await stream.write(currentBuffer.join(''));
       return;
     }
 
     for (const entry of currentBuffer) {
       await rotateBySizeIfNeeded(entry);
-      await writeToStream(stream, entry);
+      await stream.write(entry);
       currentFileSize += Buffer.byteLength(entry);
     }
   };
@@ -300,7 +289,7 @@ export default function fileTransport(options: FileTransportOptions) {
           );
           currentDate = nextDate;
           activeLogFilename = nextActiveFilename;
-          currentFileSize = getFileSizeSafe(getActiveLogPath());
+          currentFileSize = stream.initialSize;
         }
 
         // Add log entry to buffer
@@ -335,7 +324,10 @@ export default function fileTransport(options: FileTransportOptions) {
           }
           await handleFlushBuffer();
 
-          await closeStream(stream);
+          if (!stream.isOpen) {
+            return;
+          }
+          await stream.close();
 
           // Archive all log files in the directory
           await archiveLogFiles(
@@ -385,14 +377,6 @@ function formatLogFilename(
   return `${filename}-${currentDate}-${index}.log`;
 }
 
-function getFileSizeSafe(filePath: string): number {
-  try {
-    return statSync(filePath).size;
-  } catch {
-    return 0;
-  }
-}
-
 function normalizeMaxFileSizeMB(value: number | undefined): number | undefined {
   if (value === undefined) {
     return undefined;
@@ -417,18 +401,4 @@ function normalizeMaxFiles(value: number | undefined): number | undefined {
   }
 
   return Math.floor(value);
-}
-
-async function writeToStream(stream: Writable, value: string): Promise<void> {
-  const shouldDrain = !stream.write(value);
-  if (shouldDrain) {
-    await once(stream, 'drain');
-  }
-}
-
-async function closeStream(stream: Writable): Promise<void> {
-  stream.end();
-  await new Promise((resolve) => {
-    stream.once('finish', () => resolve(undefined));
-  });
 }
