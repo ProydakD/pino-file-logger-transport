@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync, unlinkSync } from 'fs';
+import { lstatSync, realpathSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { listManagedFiles, type ManagedFile } from './managed-files';
 
@@ -25,16 +25,34 @@ function oldestFirst(left: ManagedFile, right: ManagedFile): number {
   );
 }
 
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
 function removeFile(file: StoredFile) {
   try {
     unlinkSync(file.path);
     console.warn('Removed old file:', file.name);
   } catch (error) {
     // Another cleanup may already have removed this file.
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    if (!isMissing(error)) {
       throw error;
     }
   }
+}
+
+function isSeparateArchiveDirectory(directory: string, logDirectory: string) {
+  let archivePath: string;
+  try {
+    archivePath = realpathSync.native(directory);
+  } catch (error) {
+    // The archive directory is created lazily on the first compression.
+    if (isMissing(error)) {
+      return false;
+    }
+    throw error;
+  }
+  return archivePath !== realpathSync.native(logDirectory);
 }
 
 function cleanDirectory(
@@ -44,16 +62,21 @@ function cleanDirectory(
 ): StoredFile[] {
   const { filename, logDirectory, activeLogFilename, maxFiles } = options;
   const files = listManagedFiles(directory, filename);
+  const expired: StoredFile[] = [];
   const remaining: StoredFile[] = [];
   for (const file of files) {
     const active =
       directory === logDirectory && file.name === activeLogFilename;
     const stored = { ...file, path: join(directory, file.name), active };
     if (!active && cutoff && file.date < cutoff) {
-      removeFile(stored);
+      expired.push(stored);
     } else {
       remaining.push(stored);
     }
+  }
+
+  for (const file of expired.sort(oldestFirst)) {
+    removeFile(file);
   }
 
   if (maxFiles === undefined || remaining.length <= maxFiles) {
@@ -133,23 +156,31 @@ export function cleanupOldFiles(options: CleanupOptions): number | undefined {
     return;
   }
 
-  try {
-    let files = cleanDirectory(logDirectory, options, cutoff);
-    if (
-      archiveDirectory &&
-      archiveDirectory !== logDirectory &&
-      existsSync(archiveDirectory) &&
-      realpathSync.native(archiveDirectory) !==
-        realpathSync.native(logDirectory)
-    ) {
-      files = files.concat(cleanDirectory(archiveDirectory, options, cutoff));
+  const directories = new Set([logDirectory, archiveDirectory || logDirectory]);
+  let files: StoredFile[] = [];
+  let complete = true;
+  for (const directory of directories) {
+    try {
+      if (
+        directory !== logDirectory &&
+        !isSeparateArchiveDirectory(directory, logDirectory)
+      ) {
+        continue;
+      }
+      files = files.concat(cleanDirectory(directory, options, cutoff));
+    } catch (error) {
+      complete = false;
+      console.error(`Error cleaning up ${directory}:`, error);
     }
-    if (maxTotalBytes !== undefined) {
+  }
+
+  // Only local policies are safe while part of the inventory is unknown.
+  if (complete && maxTotalBytes !== undefined) {
+    try {
       return enforceSizeLimit(files, maxTotalBytes);
+    } catch (error) {
+      console.error('Error enforcing maxTotalSizeMB:', error);
     }
-  } catch (error) {
-    // Stop before evicting newer records if an older file cannot be inspected or removed.
-    console.error('Error cleaning up old files:', error);
   }
   return undefined;
 }

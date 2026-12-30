@@ -1,4 +1,10 @@
-import { readFileSync, readdirSync, unlinkSync, writeFileSync } from 'fs';
+import fs, {
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from 'fs';
 import { join, sep } from 'path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import fileTransport from '../src/transport';
@@ -162,4 +168,108 @@ it('stops eviction on a filesystem error and retries at the next cleanup', async
   expect(error).toHaveBeenCalled();
   expect(files).toEqual(expect.arrayContaining([older, recent]));
   expect(readdirSync(logDirectory).sort()).toEqual([recent, day + '.log']);
+});
+
+it('cleans logs independently but defers global eviction on an archive error', async () => {
+  const logDirectory = createLogDirectory();
+  const archiveDirectory = createLogDirectory();
+  const expired = 'log-2026-03-10.log';
+  const retained = 'log-2026-03-14.log';
+  const locked = join(archiveDirectory, 'log-2026-03-10.zip');
+  writeFileSync(join(logDirectory, expired), 'expired');
+  writeFileSync(join(logDirectory, retained), 'keep');
+  writeFileSync(locked, 'locked');
+  const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+  vi.mocked(unlinkSync).mockImplementation((path) => {
+    if (path === locked) throw denied;
+    fs.unlinkSync(path);
+  });
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const transport = fileTransport({
+    logDirectory,
+    archiveDirectory,
+    archiveFormat: 'none',
+    retentionDays: 1,
+    maxTotalSizeMB: 3 / megabyte,
+  });
+  await closeTransport(transport);
+  expect(error).toHaveBeenCalledWith(
+    expect.stringContaining(archiveDirectory),
+    denied,
+  );
+  expect(readdirSync(logDirectory).sort()).toEqual([retained, day + '.log']);
+  expect(readFileSync(locked, 'utf8')).toBe('locked');
+});
+
+it('skips a possible alias when its identity cannot be checked', async () => {
+  const logDirectory = createLogDirectory();
+  const archiveDirectory = logDirectory + sep + '.';
+  const active = join(logDirectory, day + '.log');
+  writeFileSync(active, 'active');
+  const denied = Object.assign(new Error('denied'), { code: 'EACCES' });
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.spyOn(realpathSync, 'native').mockImplementation(() => {
+    throw denied;
+  });
+  const transport = fileTransport({
+    logDirectory,
+    archiveDirectory,
+    maxTotalSizeMB: 1 / megabyte,
+    archiveFormat: 'none',
+  });
+  await closeTransport(transport);
+  expect(error).toHaveBeenCalledWith(
+    expect.stringContaining(archiveDirectory),
+    denied,
+  );
+  expect(readFileSync(active, 'utf8')).toBe('active');
+});
+
+it('continues eviction past a vanished file and a not-yet-created archive directory', async () => {
+  const logDirectory = createLogDirectory();
+  const vanished = join(logDirectory, 'log-2026-03-10.log');
+  writeFileSync(vanished, 'expired');
+  writeFileSync(join(logDirectory, 'log-2026-03-14.log'), 'large');
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.mocked(unlinkSync).mockImplementationOnce((path) => {
+    // Another process removes the file between enumeration and unlink.
+    fs.unlinkSync(vanished);
+    fs.unlinkSync(path);
+  });
+  const transport = fileTransport({
+    logDirectory,
+    archiveDirectory: join(logDirectory, 'archives'),
+    archiveFormat: 'none',
+    retentionDays: 1,
+    maxTotalSizeMB: 3 / megabyte,
+  });
+  const remaining = readdirSync(logDirectory);
+  await closeTransport(transport);
+  expect(error).not.toHaveBeenCalled();
+  expect(remaining).toEqual([day + '.log']);
+});
+
+it('stops local eviction at a locked older numeric index', async () => {
+  const logDirectory = createLogDirectory();
+  const older = 'log-2026-03-10-2.log';
+  const newer = 'log-2026-03-10-10.log';
+  for (const name of [newer, older]) {
+    writeFileSync(join(logDirectory, name), 'expired');
+  }
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.mocked(unlinkSync).mockImplementation((path) => {
+    if (path === join(logDirectory, older)) throw new Error('locked');
+    fs.unlinkSync(path);
+  });
+  await closeTransport(
+    fileTransport({
+      logDirectory,
+      archiveFormat: 'none',
+      retentionDays: 1,
+      maxFiles: 1,
+    }),
+  );
+  expect(readdirSync(logDirectory)).toEqual(
+    expect.arrayContaining([older, newer]),
+  );
 });
