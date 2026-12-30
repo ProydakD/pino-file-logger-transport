@@ -163,40 +163,26 @@ export default function fileTransport(options: FileTransportOptions) {
   let flushTimer: NodeJS.Timeout | null = null;
   let flushInFlight: Promise<void> | null = null;
 
-  const rotateBySizeIfNeeded = async (entry: string): Promise<void> => {
-    if (maxFileSizeBytes === undefined) {
-      return;
-    }
+  const rotateBySize = async () => {
+    await stream.close();
+    currentFileIndex += 1;
+    activeLogFilename = formatLogFilename(
+      safeFilename,
+      currentDate,
+      currentFileIndex,
+    );
 
-    const entrySize = Buffer.byteLength(entry);
-    const exceedsCurrentFileSize =
-      currentFileSize > 0 && currentFileSize + entrySize > maxFileSizeBytes;
+    stream = createLogFileStream(getActiveLogPath());
+    currentFileSize = stream.initialSize;
 
-    if (exceedsCurrentFileSize) {
-      await stream.close();
-      currentFileIndex += 1;
-      activeLogFilename = formatLogFilename(
+    if (stream.isOpen && cleanupOnRotation) {
+      cleanupOldFiles(
+        logDirectory,
         safeFilename,
-        currentDate,
-        currentFileIndex,
-      );
-
-      stream = createLogFileStream(getActiveLogPath());
-      currentFileSize = stream.initialSize;
-
-      if (stream.isOpen && cleanupOnRotation) {
-        cleanupOldFiles(
-          logDirectory,
-          safeFilename,
-          retentionDays,
-          archiveDirectory,
-          normalizedMaxFiles,
-          [activeLogFilename],
-        );
-      }
-    } else if (currentFileSize === 0 && entrySize > maxFileSizeBytes) {
-      console.warn(
-        'Log entry exceeds maxFileSizeMB and will be written as a single chunk.',
+        retentionDays,
+        archiveDirectory,
+        normalizedMaxFiles,
+        [activeLogFilename],
       );
     }
   };
@@ -211,11 +197,25 @@ export default function fileTransport(options: FileTransportOptions) {
       return;
     }
 
+    let batch = '';
     for (const entry of currentBuffer) {
-      await rotateBySizeIfNeeded(entry);
-      await stream.write(entry);
-      currentFileSize += Buffer.byteLength(entry);
+      const bytes = Buffer.byteLength(entry);
+      if (currentFileSize > 0 && currentFileSize + bytes > maxFileSizeBytes) {
+        if (batch) {
+          await stream.write(batch);
+          batch = '';
+        }
+        await rotateBySize();
+      }
+      if (bytes > maxFileSizeBytes) {
+        console.warn(
+          'Log entry exceeds maxFileSizeMB and will be written as a single chunk.',
+        );
+      }
+      batch += entry;
+      currentFileSize += bytes;
     }
+    await stream.write(batch);
   };
 
   // Function to flush buffer to stream
