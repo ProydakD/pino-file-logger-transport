@@ -1,7 +1,7 @@
 import { join } from 'path';
 import type { FileTransportOptions } from '../transport';
 import { archiveLogFiles, archiveSingleLogFile } from './archiver';
-import { cleanupOldFiles } from './file-cleanup';
+import { cleanupOldFiles, type SizeBudget } from './file-cleanup';
 import { createLogFileStream } from './file-system';
 import { findSegmentIndex } from './managed-files';
 
@@ -42,10 +42,10 @@ export function createRotatingFile(
   let stream = createLogFileStream(getActiveLogPath());
   let currentFileSize = stream.appendOffset;
 
-  let activeSizeLimit: number | undefined;
+  let budget: SizeBudget = { state: 'disabled' };
 
   function cleanup() {
-    activeSizeLimit = cleanupOldFiles({
+    budget = cleanupOldFiles({
       logDirectory,
       filename,
       retentionDays,
@@ -106,12 +106,11 @@ export function createRotatingFile(
 
   async function writeBatch(batch: string) {
     await stream.write(batch);
-    if (
-      stream.isOpen &&
-      cleanupOnRotation &&
-      activeSizeLimit !== undefined &&
-      currentFileSize > activeSizeLimit
-    ) {
+    // A failed scan gets one new attempt per successful batch.
+    const due =
+      budget.state === 'retry' ||
+      (budget.state === 'tracking' && currentFileSize > budget.activeSizeLimit);
+    if (stream.isOpen && cleanupOnRotation && due) {
       cleanup();
     }
   }
@@ -119,7 +118,7 @@ export function createRotatingFile(
   async function write(currentBuffer: string[]) {
     if (maxFileSizeBytes === undefined) {
       const batch = currentBuffer.join('');
-      if (activeSizeLimit !== undefined) {
+      if (budget.state === 'tracking' || budget.state === 'retry') {
         currentFileSize += Buffer.byteLength(batch);
       }
       await writeBatch(batch);

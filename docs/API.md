@@ -31,6 +31,8 @@ With `maxTotalSizeMB: 1024`, the transport targets 1 GiB of managed files. Clean
 
 Cleanup runs at startup. With `cleanupOnRotation: true` (default), it also runs after rotation, at close and as a batch crosses the remaining budget while older files exist. A batch or compression can temporarily exceed the budget. The active log counts toward the total and is always kept, even if it exceeds the budget by itself. Use `maxFileSizeMB` to rotate that file.
 
+If cleanup fails in one directory, the transport still applies `retentionDays` and `maxFiles` in the other directory when it can verify that the two are distinct. It defers global eviction until it can check both directories and file sizes. With `maxTotalSizeMB` set and `cleanupOnRotation: true`, the transport retries an incomplete check once per successfully written batch, even when size rotation is off. After recovery it uses the remaining budget to avoid scanning on every write.
+
 ## Main Functions
 
 ### `fileTransport(options: FileTransportOptions)`

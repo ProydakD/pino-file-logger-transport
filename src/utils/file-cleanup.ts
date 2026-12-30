@@ -17,6 +17,10 @@ interface StoredFile extends ManagedFile {
   active: boolean;
 }
 
+export type SizeBudget =
+  | { state: 'disabled' | 'active-only' | 'retry' }
+  | { state: 'tracking'; activeSizeLimit: number };
+
 function oldestFirst(left: ManagedFile, right: ManagedFile): number {
   return (
     left.date.getTime() - right.date.getTime() ||
@@ -91,13 +95,13 @@ function cleanDirectory(
   return closed.concat(remaining.filter((file) => file.active));
 }
 
-function enforceSizeLimit(files: StoredFile[], maxBytes: number) {
+function enforceSizeLimit(files: StoredFile[], maxBytes: number): SizeBudget {
   let activeBytes = 0;
   let retainedBytes = 0;
   const closed = [];
   for (const file of files) {
-    const stats = lstatSync(file.path, { throwIfNoEntry: false });
-    if (!stats?.isFile()) {
+    const stats = lstatSync(file.path);
+    if (!stats.isFile()) {
       continue;
     }
     if (file.active) {
@@ -108,9 +112,11 @@ function enforceSizeLimit(files: StoredFile[], maxBytes: number) {
     }
   }
 
+  let remaining = closed.length;
   if (activeBytes + retainedBytes > maxBytes) {
     for (const file of closed.sort(oldestFirst)) {
       removeFile(file);
+      remaining--;
       retainedBytes -= file.size;
       if (activeBytes + retainedBytes <= maxBytes) {
         break;
@@ -121,7 +127,9 @@ function enforceSizeLimit(files: StoredFile[], maxBytes: number) {
     console.warn('Active log exceeds maxTotalSizeMB:', `${activeBytes} bytes`);
   }
   // With only the active log left, there is nothing to evict until rotation.
-  return retainedBytes > 0 ? maxBytes - retainedBytes : undefined;
+  return remaining === 0
+    ? { state: 'active-only' }
+    : { state: 'tracking', activeSizeLimit: maxBytes - retainedBytes };
 }
 
 function calculateCutoffDate(retentionDays: number): Date {
@@ -144,7 +152,7 @@ function normalizeRetentionDays(retentionDays: number): Date | null {
 }
 
 /** Apply age and count per directory, then the combined size budget. */
-export function cleanupOldFiles(options: CleanupOptions): number | undefined {
+export function cleanupOldFiles(options: CleanupOptions): SizeBudget {
   const { logDirectory, archiveDirectory, retentionDays, maxTotalBytes } =
     options;
   const cutoff = normalizeRetentionDays(retentionDays);
@@ -153,7 +161,7 @@ export function cleanupOldFiles(options: CleanupOptions): number | undefined {
     options.maxFiles === undefined &&
     maxTotalBytes === undefined
   ) {
-    return;
+    return { state: 'disabled' };
   }
 
   const directories = new Set([logDirectory, archiveDirectory || logDirectory]);
@@ -174,13 +182,17 @@ export function cleanupOldFiles(options: CleanupOptions): number | undefined {
     }
   }
 
-  // Only local policies are safe while part of the inventory is unknown.
-  if (complete && maxTotalBytes !== undefined) {
-    try {
-      return enforceSizeLimit(files, maxTotalBytes);
-    } catch (error) {
-      console.error('Error enforcing maxTotalSizeMB:', error);
-    }
+  if (maxTotalBytes === undefined) {
+    return { state: 'disabled' };
   }
-  return undefined;
+  // Only local policies are safe while part of the inventory is unknown.
+  if (!complete) {
+    return { state: 'retry' };
+  }
+  try {
+    return enforceSizeLimit(files, maxTotalBytes);
+  } catch (error) {
+    console.error('Error enforcing maxTotalSizeMB:', error);
+    return { state: 'retry' };
+  }
 }

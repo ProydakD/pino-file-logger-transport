@@ -1,4 +1,5 @@
 import fs, {
+  lstatSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -12,11 +13,20 @@ import { closeTransport, createLogDirectory } from './fixtures';
 
 vi.mock('fs', async (importOriginal) => {
   const fs = await importOriginal<typeof import('fs')>();
-  return { ...fs, unlinkSync: vi.fn(fs.unlinkSync) };
+  return {
+    ...fs,
+    readdirSync: vi.fn(fs.readdirSync),
+    lstatSync: vi.fn(fs.lstatSync),
+    unlinkSync: vi.fn(fs.unlinkSync),
+  };
 });
 
 const day = 'log-2026-03-15';
 const megabyte = 1024 * 1024;
+const records = Array.from(
+  { length: 8 },
+  (_, id) => JSON.stringify({ level: 30, id, msg: 'quota' }) + '\n',
+);
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -273,3 +283,137 @@ it('stops local eviction at a locked older numeric index', async () => {
     expect.arrayContaining([older, newer]),
   );
 });
+
+it.each([
+  { when: 'startup', retentionDays: 0, maxFileSizeMB: undefined, resumeAt: 4 },
+  { when: 'quota crossing', retentionDays: 7, maxFileSizeMB: 1, resumeAt: 6 },
+])(
+  'retries an unlink failure at $when before close',
+  async ({ retentionDays, maxFileSizeMB, resumeAt }) => {
+    const logDirectory = createLogDirectory();
+    const older = join(logDirectory, 'log-2026-03-14.log');
+    const active = join(logDirectory, day + '.log');
+    writeFileSync(older, records.slice(0, 4).join(''));
+    const busy = Object.assign(new Error('locked'), { code: 'EBUSY' });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(unlinkSync).mockImplementationOnce(() => {
+      throw busy;
+    });
+    const transport = fileTransport({
+      logDirectory,
+      archiveFormat: 'none',
+      retentionDays,
+      maxFileSizeMB,
+      maxTotalSizeMB: 170 / megabyte,
+      bufferSize: 1,
+    });
+    try {
+      if (resumeAt > 4) {
+        transport.write(records.slice(4, resumeAt).join(''));
+      }
+      await vi.waitFor(() => {
+        expect(error).toHaveBeenCalledWith(expect.any(String), busy);
+      });
+      expect(fs.existsSync(older)).toBe(true);
+      transport.write(records[resumeAt]);
+      await vi.waitFor(() => expect(fs.existsSync(older)).toBe(false));
+      transport.write(records.slice(resumeAt + 1).join(''));
+      await vi.waitFor(() => {
+        expect(readFileSync(active, 'utf8')).toBe(records.slice(4).join(''));
+      });
+      expect(unlinkSync).toHaveBeenCalledTimes(2);
+    } finally {
+      await closeTransport(transport);
+    }
+  },
+);
+
+it('keeps tracking a closed zero-byte file until the active log exceeds the budget', async () => {
+  const logDirectory = createLogDirectory();
+  const empty = join(logDirectory, 'log-2026-03-14.log');
+  writeFileSync(empty, '');
+  const transport = fileTransport({
+    logDirectory,
+    maxTotalSizeMB: 1 / megabyte,
+    bufferSize: 1,
+  });
+  try {
+    transport.write(records[0]);
+    await vi.waitFor(() => expect(fs.existsSync(empty)).toBe(false));
+    expect(readFileSync(join(logDirectory, day + '.log'), 'utf8')).toBe(
+      records[0],
+    );
+  } finally {
+    await closeTransport(transport);
+  }
+});
+
+it.each(['readdir', 'lstat'])(
+  'retries a repeated %s failure once per batch and restores the cached threshold',
+  async (operation) => {
+    const logDirectory = createLogDirectory();
+    const older = join(logDirectory, 'log-2026-03-14.log');
+    const active = join(logDirectory, day + '.log');
+    writeFileSync(older, '1234');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fail = () => {
+      throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    };
+    const inspect =
+      operation === 'readdir' ? vi.mocked(readdirSync) : vi.mocked(lstatSync);
+    inspect.mockImplementationOnce(fail).mockImplementationOnce(fail);
+    const line = '{"id":0}\n';
+    const transport = fileTransport({
+      logDirectory,
+      archiveFormat: 'none',
+      maxTotalSizeMB: (4 + 3 * line.length) / megabyte,
+      bufferSize: 1,
+    });
+    try {
+      transport.write(line.repeat(3));
+      await vi.waitFor(() => {
+        expect(readFileSync(active, 'utf8')).toBe(line.repeat(3));
+        expect(readdirSync).toHaveBeenCalledTimes(3);
+      });
+      expect(fs.existsSync(older)).toBe(true);
+      expect(error).toHaveBeenCalledTimes(2);
+      transport.write(line.repeat(2));
+      await vi.waitFor(() => {
+        expect(readFileSync(active, 'utf8')).toBe(line.repeat(5));
+        expect(fs.existsSync(older)).toBe(false);
+      });
+      expect(readdirSync).toHaveBeenCalledTimes(4);
+    } finally {
+      await closeTransport(transport);
+    }
+  },
+);
+
+it.each([
+  { cleanupOnRotation: false, maxTotalSizeMB: 1 },
+  { cleanupOnRotation: true, maxTotalSizeMB: undefined },
+])(
+  'does not retry outside the active quota policy ($cleanupOnRotation, $maxTotalSizeMB)',
+  async (options) => {
+    const logDirectory = createLogDirectory();
+    const old = join(logDirectory, 'log-2026-03-10.log');
+    writeFileSync(old, 'keep');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(readdirSync).mockImplementationOnce(() => {
+      throw new Error('unavailable');
+    });
+    const transport = fileTransport({
+      ...options,
+      logDirectory,
+      archiveFormat: 'none',
+      retentionDays: 0,
+      bufferSize: 1,
+    });
+    const batch = records.join('');
+    transport.write(batch);
+    await closeTransport(transport);
+    expect(readdirSync).toHaveBeenCalledTimes(1);
+    expect(readFileSync(old, 'utf8')).toBe('keep');
+    expect(readFileSync(join(logDirectory, day + '.log'), 'utf8')).toBe(batch);
+  },
+);
