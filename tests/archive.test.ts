@@ -1,10 +1,21 @@
-import { ReadStream, readFileSync, readdirSync, writeFileSync } from 'fs';
+import {
+  ReadStream,
+  WriteStream,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from 'fs';
 import { join } from 'path';
 import { gunzipSync, inflateRawSync } from 'zlib';
 import { expect, it, vi } from 'vitest';
 import { archiveLogFiles } from '../src/utils/archiver';
 import { createLogDirectory } from './fixtures';
 
+const formats = [
+  ['zip', '.zip'],
+  ['tar', '.tar'],
+  ['gzip', '.tar.gz'],
+] as const;
 const base = 'web-2025-03-04-3';
 const contents = 'archived record\n';
 
@@ -32,11 +43,7 @@ it('keeps both files on collision and removes its staging file', async () => {
   expect(readdirSync(archives)).toEqual([base + '.zip']);
 });
 
-it.each([
-  ['zip', '.zip'],
-  ['tar', '.tar'],
-  ['gzip', '.tar.gz'],
-] as const)(
+it.each(formats)(
   'publishes a complete %s archive before removing the source',
   async (format, extension) => {
     const logs = createLogDirectory();
@@ -76,26 +83,74 @@ it('retains the source when the output directory cannot be created', async () =>
   }
 });
 
-it('discards partial output after a read error and can retry', async () => {
+it.each(formats)(
+  'discards partial %s output after a read error and can retry',
+  async (format, extension) => {
+    const logs = createLogDirectory();
+    const log = join(logs, base + '.log');
+    writeFileSync(log, contents);
+    const failure = new Error('read failed');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const read = vi
+      .spyOn(ReadStream.prototype, '_read')
+      .mockImplementationOnce(function (this: ReadStream) {
+        this.destroy(failure);
+      });
+    try {
+      await archiveLogFiles(logs, 'web', '2025-03-05', format);
+      expect(error).toHaveBeenCalledWith(expect.any(String), failure);
+      expect(readdirSync(logs)).toEqual([base + '.log']);
+      expect(readFileSync(log, 'utf8')).toBe(contents);
+    } finally {
+      read.mockRestore();
+      error.mockRestore();
+    }
+    await archiveLogFiles(logs, 'web', '2025-03-05', format);
+    expect(readdirSync(logs)).toEqual([base + extension]);
+  },
+);
+
+it.each(formats)(
+  'keeps the log when the %s output fails during compression',
+  async (format) => {
+    const logs = createLogDirectory();
+    const log = join(logs, base + '.log');
+    const original = contents.repeat(16384);
+    writeFileSync(log, original);
+    const failure = Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const write = vi
+      .spyOn(WriteStream.prototype, 'write')
+      .mockImplementationOnce(function (this: WriteStream) {
+        this.destroy(failure);
+        return false;
+      });
+    try {
+      await archiveLogFiles(logs, 'web', '2025-03-05', format);
+      expect(error).toHaveBeenCalledWith(expect.any(String), failure);
+      expect(readdirSync(logs)).toEqual([base + '.log']);
+      expect(readFileSync(log, 'utf8')).toBe(original);
+    } finally {
+      write.mockRestore();
+      error.mockRestore();
+    }
+  },
+);
+
+it('rejects invalid compression levels before starting the ZIP stream', async () => {
   const logs = createLogDirectory();
   const log = join(logs, base + '.log');
   writeFileSync(log, contents);
-  const failure = new Error('read failed');
   const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-  const read = vi
-    .spyOn(ReadStream.prototype, '_read')
-    .mockImplementationOnce(function (this: ReadStream) {
-      this.destroy(failure);
-    });
   try {
-    await archiveLogFiles(logs, 'web', '2025-03-05');
-    expect(error).toHaveBeenCalledWith(expect.any(String), failure);
+    await archiveLogFiles(logs, 'web', '2025-03-05', 'zip', 10);
+    expect(error).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(RangeError),
+    );
     expect(readdirSync(logs)).toEqual([base + '.log']);
     expect(readFileSync(log, 'utf8')).toBe(contents);
   } finally {
-    read.mockRestore();
     error.mockRestore();
   }
-  await archiveLogFiles(logs, 'web', '2025-03-05');
-  expect(readdirSync(logs)).toEqual([base + '.zip']);
 });

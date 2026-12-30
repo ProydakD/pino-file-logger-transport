@@ -56,11 +56,13 @@
   "dependencies": {
     "archiver": "^7.0.1",
     "pino-abstract-transport": "^3.0.0",
-    "sonic-boom": "^4.2.1"
+    "sonic-boom": "^4.2.1",
+    "tar-stream": "^3.1.7"
   },
   "devDependencies": {
     "@types/archiver": "^6.0.4",
     "@types/node": "^24.11.0",
+    "@types/tar-stream": "^3.1.5",
     "@typescript-eslint/eslint-plugin": "^8.56.1",
     "@typescript-eslint/parser": "^8.56.1",
     "eslint": "^8.57.1",

@@ -7,8 +7,11 @@ import {
   type WriteStream,
 } from 'fs';
 import { copyFile, link, lstat, mkdir, open, unlink } from 'fs/promises';
+import { Duplex } from 'stream';
 import { pipeline } from 'stream/promises';
-import { join } from 'path';
+import { basename, join } from 'path';
+import { createGzip } from 'zlib';
+import { pack } from 'tar-stream';
 import archiver from 'archiver';
 import type { ArchiveFormat } from '../types';
 import { listManagedFiles } from './managed-files';
@@ -54,17 +57,17 @@ type CompressionFormat = Exclude<ArchiveFormat, 'none'>;
 
 const extensions = { zip: '.zip', gzip: '.tar.gz', tar: '.tar' };
 
-function createArchive(format: CompressionFormat, level: number) {
-  switch (format) {
-    case 'zip':
-      return archiver('zip', { zlib: { level } });
-    case 'gzip':
-      return archiver('tar', { gzip: true, gzipOptions: { level } });
-    case 'tar':
-      return archiver('tar');
-    default:
-      throw new Error(`Unsupported archive format: ${format}`);
-  }
+function createTarStream(name: string, stats: Stats) {
+  const archive = pack();
+  const entry = archive.entry({
+    name,
+    size: stats.size,
+    mtime: stats.mtime,
+    mode: stats.mode & 0o777,
+  });
+  entry.once('finish', () => archive.finalize());
+  // Both ends must participate in pipeline so a failed write also closes the entry.
+  return Duplex.from({ writable: entry, readable: archive });
 }
 
 async function publishArchive(staging: string, destination: string) {
@@ -81,18 +84,28 @@ async function publishArchive(staging: string, destination: string) {
 }
 
 async function writeArchive(
-  archive: archiver.Archiver,
+  format: CompressionFormat,
+  level: number,
   output: WriteStream,
   source: string,
-  logFile: string,
   stats: Stats,
 ) {
+  const name = basename(source);
   const input = createReadStream(source);
+  if (format !== 'zip') {
+    const tar = createTarStream(name, stats);
+    if (format === 'gzip') {
+      return pipeline(input, tar, createGzip({ level }), output);
+    }
+    return pipeline(input, tar, output);
+  }
+
+  const archive = archiver('zip', { zlib: { level } });
   const writing = pipeline(archive, output);
   input.on('error', (error) => archive.destroy(error));
   archive.on('warning', (error) => archive.destroy(error));
   try {
-    archive.append(input, { name: logFile, stats, date: stats.mtime });
+    archive.append(input, { name, stats, date: stats.mtime });
     await Promise.all([archive.finalize(), writing]);
   } finally {
     input.destroy();
@@ -122,15 +135,24 @@ export async function archiveSingleLogFile(
       return;
     }
 
-    const archive = createArchive(format, level);
+    if (format !== 'zip' && format !== 'gzip' && format !== 'tar') {
+      throw new Error(`Unsupported archive format: ${format}`);
+    }
+    // ZIP creates its compressor asynchronously, outside this try/catch.
+    if (
+      format !== 'tar' &&
+      (!Number.isInteger(level) || level < -1 || level > 9)
+    ) {
+      throw new RangeError(`Invalid compressionLevel: ${level}`);
+    }
     await mkdir(archiveDirectory, { recursive: true });
     const handle = await open(staging, 'wx');
     try {
       await writeArchive(
-        archive,
+        format,
+        level,
         handle.createWriteStream(),
         source,
-        logFile,
         stats,
       );
       const latest = await lstat(source);

@@ -17,7 +17,7 @@ Interface for transport configuration options.
 | `flushInterval` | `number` | `1000` | Time in ms from the first queued record until a flush starts. A full buffer flushes earlier. Records arriving during a write wait for it to finish. |
 | `level` | `'fatal' \| 'error' \| 'warn' \| 'info' \| 'debug' \| 'trace' \| 'silent'` | `'info'` | Minimum log level to write |
 | `archiveFormat` | `'zip' \| 'gzip' \| 'tar' \| 'none'` | `'zip'` | Archive format for old logs |
-| `compressionLevel` | `number` | `6` | Archive compression level (0-9) |
+| `compressionLevel` | `number` | `6` | Integer compression level for ZIP and GZIP (0-9). The value `-1` selects the zlib default. TAR ignores this option. |
 | `archiveDirectory` | `string` | same as `logDirectory` | Directory for storing archives |
 | `cleanupOnRotation` | `boolean` | `true` | Clean up old files on rotation |
 | `archiveOnRotation` | `boolean` | `false` | Archive the closed segment on size rotation and older logs on date rotation, before cleanup |
@@ -36,6 +36,8 @@ Cleanup runs at startup. With `cleanupOnRotation: true` (default), it also runs 
 ### `fileTransport(options: FileTransportOptions)`
 
 To run in a worker, pass `target: 'pino-file-logger-transport'` to `pino.transport()`. For direct use in the current thread, load the factory with either module system.
+
+TypeScript projects need `@types/node` for the stream types returned by the factory.
 
 ```js
 // ES modules
@@ -105,4 +107,4 @@ filename-YYYY-MM-DD-2.log
 - GZIP: `filename-YYYY-MM-DD.tar.gz`
 - TAR: `filename-YYYY-MM-DD.tar`
 
-An archive is finalized in a temporary file before publication. If the destination already exists, both the archive and source log are kept and the error is reported to stderr. Normal retention still applies. On volumes without hard links, an exclusive copy can be visible while it is in progress.
+An archive is finalized in a temporary file before publication. If compression, reading or writing fails, the transport reports the error to stderr and keeps the source log. An existing archive is preserved on a name collision. Normal retention still applies. On volumes without hard links, an exclusive copy can be visible while it is in progress.
