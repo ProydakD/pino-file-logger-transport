@@ -122,6 +122,10 @@ export default function fileTransport(options: FileTransportOptions) {
   );
   const buffer = createLogBuffer(bufferSize, flushInterval, file.write);
 
+  // Keep the parsed record available to Pino metadata and level filtering.
+  // Serializing it again would round integers outside the safe JS range.
+  const originalLines = new WeakMap<object, string>();
+
   async function consume(source: AsyncIterable<PinoLogEntry>) {
     for await (const obj of source) {
       try {
@@ -138,7 +142,8 @@ export default function fileTransport(options: FileTransportOptions) {
           await file.rotateByDate(nextDate);
         }
 
-        const pending = buffer.push(JSON.stringify(obj) + '\n');
+        const line = originalLines.get(obj) ?? JSON.stringify(obj);
+        const pending = buffer.push(line + '\n');
         if (pending) {
           await pending;
         }
@@ -156,6 +161,13 @@ export default function fileTransport(options: FileTransportOptions) {
       return processing;
     },
     {
+      parseLine(line) {
+        const record: unknown = JSON.parse(line);
+        if (record !== null && typeof record === 'object') {
+          originalLines.set(record, line);
+        }
+        return record;
+      },
       async close() {
         try {
           // The last entry can still be rotating when the input emits end.

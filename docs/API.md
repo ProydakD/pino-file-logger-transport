@@ -45,6 +45,10 @@ Creates a transport for Pino logger.
 
 When `archiveOnRotation` is enabled, compression completes before the next batch is written. With separate directories, `maxFiles` applies independently to each after archiving. By default, closing the transport also archives old logs and reapplies the count limit. Disable compression with `archiveFormat: 'none'`.
 
+### Record fidelity
+
+The level filter uses the parsed object. The file receives the original JSON text of each accepted object with one LF terminator. This preserves large integer IDs, escapes, whitespace and duplicate keys exactly as emitted. Consumers that parse large integers into JavaScript numbers may still round them.
+
 ### File errors
 
 File opening is synchronous at startup and rotation, before cleanup. Writes are asynchronous. If opening or writing fails, the affected batch and subsequent batches for that segment go to stderr with the `FALLBACK:` prefix. A partial write may also leave a prefix in the log file. Rotation attempts to open the next file normally.
