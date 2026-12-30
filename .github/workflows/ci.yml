@@ -44,7 +44,7 @@ jobs:
       run: |
         consumer=$(mktemp -d)
         npm pack --ignore-scripts --pack-destination "$consumer"
-        cp tests/package-smoke.mjs "$consumer/"
+        cp tests/package-smoke.mjs tests/slow-archive.cjs "$consumer/"
         cd "$consumer"
         npm install --ignore-scripts --no-audit --no-fund --no-save ./*.tgz pino@${{ matrix.pino-version }}
         node --test package-smoke.mjs

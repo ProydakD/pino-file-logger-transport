@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { inflateRawSync } from 'node:zlib';
 import pino from 'pino';
 import fileTransport from 'pino-file-logger-transport';
 
@@ -76,3 +77,81 @@ test(
     );
   },
 );
+
+function readZippedLog(path) {
+  const zip = readFileSync(path);
+  assert.equal(zip.readUInt32LE(zip.length - 22), 0x06054b50);
+  const offset = 30 + zip.readUInt16LE(26) + zip.readUInt16LE(28);
+  return inflateRawSync(zip.subarray(offset)).toString();
+}
+
+for (const { name, count, maxFiles, slow } of [
+  { name: 'keeps the last ZIP and log', count: 500, maxFiles: 1 },
+  { name: 'preserves every segment in order', count: 500, maxFiles: 500 },
+  { name: 'waits for slow drain', count: 500, maxFiles: 1, slow: true },
+  { name: 'waits for slow close', count: 2, maxFiles: 1, slow: true },
+]) {
+  test(
+    `named worker ${name} on immediate end`,
+    { timeout: 90000 },
+    async (t) => {
+      const logDirectory = createDirectory(t);
+      const archiveDirectory = createDirectory(t);
+      const transport = pino.transport({
+        target,
+        worker: slow
+          ? { execArgv: ['--require', commonJS.resolve('./slow-archive.cjs')] }
+          : {},
+        options: {
+          logDirectory,
+          archiveDirectory,
+          maxFileSizeMB: 1 / 1024,
+          maxFiles,
+          archiveOnRotation: true,
+          archiveFormat: 'zip',
+          bufferSize: 100,
+        },
+      });
+      await once(transport, 'ready');
+      transport.ref();
+      t.after(() => transport.unref());
+      // Even on error, wait for the worker to stop before inspecting its files.
+      const errors = [];
+      transport.on('error', (error) => errors.push(error.message));
+      const closed = new Promise((resolve) => transport.once('close', resolve));
+      const logger = pino({ base: null, timestamp: false }, transport);
+      const msg = 'z'.repeat(900);
+      const start = performance.now();
+      for (let id = 0; id < count; id++) {
+        logger.info({ id }, msg);
+      }
+      transport.end();
+      await closed;
+
+      const logs = readdirSync(logDirectory);
+      const archives = readdirSync(archiveDirectory);
+      t.diagnostic(`Logs: ${logs.join(', ')}. Archives: ${archives.length}`);
+      assert.deepEqual(errors, []);
+      if (slow) {
+        assert.ok(performance.now() - start > 10000);
+      }
+      assert.equal(logs.length, 1);
+      const last = count - 1;
+      const suffix = `-${last}.log`;
+      assert.ok(logs[0].endsWith(suffix));
+      const base = logs[0].slice(0, -suffix.length);
+      const first = Math.max(0, last - maxFiles);
+      const expected = (id) => JSON.stringify({ level: 30, id, msg }) + '\n';
+      assert.equal(archives.length, last - first);
+      for (let id = first; id < last; id++) {
+        const name = id === 0 ? base : `${base}-${id}`;
+        const line = readZippedLog(join(archiveDirectory, name + '.zip'));
+        assert.equal(line, expected(id));
+      }
+      assert.equal(
+        readFileSync(join(logDirectory, logs[0]), 'utf8'),
+        expected(last),
+      );
+    },
+  );
+}
