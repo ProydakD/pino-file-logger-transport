@@ -1,123 +1,111 @@
-import { existsSync, unlinkSync } from 'fs';
+import { existsSync, lstatSync, realpathSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { listManagedFiles, type ManagedFile } from './managed-files';
 
-/**
- * Calculates the cutoff date based on retention days
- *
- * @param retentionDays - Number of days to retain files
- * @returns Cutoff date
- */
+interface CleanupOptions {
+  logDirectory: string;
+  archiveDirectory?: string;
+  filename: string;
+  activeLogFilename: string;
+  retentionDays: number;
+  maxFiles?: number;
+  maxTotalBytes?: number;
+}
+
+interface StoredFile extends ManagedFile {
+  path: string;
+  active: boolean;
+}
+
+function oldestFirst(left: ManagedFile, right: ManagedFile): number {
+  return (
+    left.date.getTime() - right.date.getTime() ||
+    left.index - right.index ||
+    left.name.localeCompare(right.name)
+  );
+}
+
+function removeFile(file: StoredFile) {
+  try {
+    unlinkSync(file.path);
+    console.warn('Removed old file:', file.name);
+  } catch (error) {
+    // Another cleanup may already have removed this file.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error;
+    }
+  }
+}
+
+function cleanDirectory(
+  directory: string,
+  options: CleanupOptions,
+  cutoff: Date | null,
+): StoredFile[] {
+  const { filename, logDirectory, activeLogFilename, maxFiles } = options;
+  const files = listManagedFiles(directory, filename);
+  const remaining: StoredFile[] = [];
+  for (const file of files) {
+    const active =
+      directory === logDirectory && file.name === activeLogFilename;
+    const stored = { ...file, path: join(directory, file.name), active };
+    if (!active && cutoff && file.date < cutoff) {
+      removeFile(stored);
+    } else {
+      remaining.push(stored);
+    }
+  }
+
+  if (maxFiles === undefined || remaining.length <= maxFiles) {
+    return remaining;
+  }
+
+  const closed = remaining.filter((file) => !file.active).sort(oldestFirst);
+  const excess = remaining.length - maxFiles;
+  for (const file of closed.splice(0, excess)) {
+    removeFile(file);
+  }
+  return closed.concat(remaining.filter((file) => file.active));
+}
+
+function enforceSizeLimit(files: StoredFile[], maxBytes: number) {
+  let activeBytes = 0;
+  let retainedBytes = 0;
+  const closed = [];
+  for (const file of files) {
+    const stats = lstatSync(file.path, { throwIfNoEntry: false });
+    if (!stats?.isFile()) {
+      continue;
+    }
+    if (file.active) {
+      activeBytes = stats.size;
+    } else {
+      retainedBytes += stats.size;
+      closed.push({ ...file, size: stats.size });
+    }
+  }
+
+  if (activeBytes + retainedBytes > maxBytes) {
+    for (const file of closed.sort(oldestFirst)) {
+      removeFile(file);
+      retainedBytes -= file.size;
+      if (activeBytes + retainedBytes <= maxBytes) {
+        break;
+      }
+    }
+  }
+  if (activeBytes > maxBytes) {
+    console.warn('Active log exceeds maxTotalSizeMB:', `${activeBytes} bytes`);
+  }
+  // With only the active log left, there is nothing to evict until rotation.
+  return retainedBytes > 0 ? maxBytes - retainedBytes : undefined;
+}
+
 function calculateCutoffDate(retentionDays: number): Date {
   const now = new Date();
   const cutoffDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   cutoffDate.setDate(cutoffDate.getDate() - retentionDays);
   return cutoffDate;
-}
-
-/**
- * Deletes a file if it exists
- *
- * @param filePath - Path to the file
- */
-function deleteFileIfExists(filePath: string, fileName: string): void {
-  if (existsSync(filePath)) {
-    unlinkSync(filePath);
-    console.warn('Removed old file:', fileName);
-  }
-}
-
-/**
- * Processes files in a directory for cleanup
- *
- * @param directory - Directory to process
- * @param filename - Base filename for log files
- * @param cutoffDate - Cutoff date for file retention
- */
-function processDirectoryFiles(
-  directory: string,
-  filename: string,
-  cutoffDate: Date | null,
-  maxFiles: number | undefined,
-  protectedFiles: Set<string>,
-): void {
-  try {
-    const managedFiles = listManagedFiles(directory, filename);
-    const remainingFiles = new Map<string, ManagedFile>();
-    managedFiles.forEach((file) => {
-      remainingFiles.set(file.name, file);
-    });
-
-    if (cutoffDate) {
-      // Check each file against retention policy first
-      for (const file of managedFiles) {
-        if (protectedFiles.has(file.name)) {
-          continue;
-        }
-
-        if (file.date < cutoffDate) {
-          const filePath = join(directory, file.name);
-          deleteFileIfExists(filePath, file.name);
-          remainingFiles.delete(file.name);
-        }
-      }
-    }
-
-    if (typeof maxFiles === 'number') {
-      const remaining = Array.from(remainingFiles.values());
-      const protectedInDirectoryCount = remaining.filter((file) =>
-        protectedFiles.has(file.name),
-      ).length;
-      const missingProtectedCount = Math.max(
-        0,
-        protectedFiles.size - protectedInDirectoryCount,
-      );
-      const maxDeletableCount = Math.max(
-        0,
-        maxFiles - protectedInDirectoryCount - missingProtectedCount,
-      );
-
-      const deletableFiles = remaining
-        .filter((file) => !protectedFiles.has(file.name))
-        .sort((left, right) => {
-          const byDate = left.date.getTime() - right.date.getTime();
-          if (byDate !== 0) {
-            return byDate;
-          }
-
-          const byIndex = left.index - right.index;
-          if (byIndex !== 0) {
-            return byIndex;
-          }
-
-          return left.name.localeCompare(right.name);
-        });
-
-      const deleteCount = deletableFiles.length - maxDeletableCount;
-      if (deleteCount > 0) {
-        for (const file of deletableFiles.slice(0, deleteCount)) {
-          const filePath = join(directory, file.name);
-          deleteFileIfExists(filePath, file.name);
-          remainingFiles.delete(file.name);
-        }
-      }
-    }
-  } catch (error) {
-    console.error(`Error processing directory ${directory}:`, error);
-  }
-}
-
-function normalizeMaxFiles(maxFiles: number | undefined): number | undefined {
-  if (maxFiles === undefined) {
-    return undefined;
-  }
-
-  if (!Number.isFinite(maxFiles) || maxFiles < 1) {
-    console.warn('Invalid maxFiles value, skipping max files cleanup:', maxFiles);
-    return undefined;
-  }
-
-  return Math.floor(maxFiles);
 }
 
 function normalizeRetentionDays(retentionDays: number): Date | null {
@@ -132,60 +120,36 @@ function normalizeRetentionDays(retentionDays: number): Date | null {
   return calculateCutoffDate(retentionDays);
 }
 
-/**
- * Clean up old log files and archives based on retention days/max files.
- *
- * @param logDirectory - Directory containing log files
- * @param filename - Base filename for log files
- * @param retentionDays - Number of days to retain files
- * @param archiveDirectory - Directory containing archives (if different from logDirectory)
- * @param maxFiles - Maximum amount of files to keep per directory
- * @param protectedFilenames - File names that should never be removed
- */
-export function cleanupOldFiles(
-  logDirectory: string,
-  filename: string,
-  retentionDays: number,
-  archiveDirectory?: string,
-  maxFiles?: number,
-  protectedFilenames: string[] = [],
-): void {
+/** Apply age and count per directory, then the combined size budget. */
+export function cleanupOldFiles(options: CleanupOptions): number | undefined {
+  const { logDirectory, archiveDirectory, retentionDays, maxTotalBytes } =
+    options;
+  const cutoff = normalizeRetentionDays(retentionDays);
+  if (
+    !cutoff &&
+    options.maxFiles === undefined &&
+    maxTotalBytes === undefined
+  ) {
+    return;
+  }
+
   try {
-    const cutoffDate = normalizeRetentionDays(retentionDays);
-    const normalizedMaxFiles = normalizeMaxFiles(maxFiles);
-
-    if (cutoffDate === null && normalizedMaxFiles === undefined) {
-      return;
+    let files = cleanDirectory(logDirectory, options, cutoff);
+    if (
+      archiveDirectory &&
+      archiveDirectory !== logDirectory &&
+      existsSync(archiveDirectory) &&
+      realpathSync.native(archiveDirectory) !==
+        realpathSync.native(logDirectory)
+    ) {
+      files = files.concat(cleanDirectory(archiveDirectory, options, cutoff));
     }
-
-    const protectedFiles = new Set(protectedFilenames);
-
-    // Process files in log directory
-    processDirectoryFiles(
-      logDirectory,
-      filename,
-      cutoffDate,
-      normalizedMaxFiles,
-      protectedFiles,
-    );
-
-    // If archive directory is specified and different from log directory, process it too
-    if (archiveDirectory && archiveDirectory !== logDirectory) {
-      try {
-        if (existsSync(archiveDirectory)) {
-          processDirectoryFiles(
-            archiveDirectory,
-            filename,
-            cutoffDate,
-            normalizedMaxFiles,
-            new Set<string>(),
-          );
-        }
-      } catch (archiveDirError) {
-        console.error('Error accessing archive directory:', archiveDirError);
-      }
+    if (maxTotalBytes !== undefined) {
+      return enforceSizeLimit(files, maxTotalBytes);
     }
   } catch (error) {
+    // Stop before evicting newer records if an older file cannot be inspected or removed.
     console.error('Error cleaning up old files:', error);
   }
+  return undefined;
 }

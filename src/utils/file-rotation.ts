@@ -22,11 +22,8 @@ export function createRotatingFile(
     maxFiles,
   } = options;
 
-  const normalizedMaxFileSizeMB = normalizeMaxFileSizeMB(maxFileSizeMB);
-  const maxFileSizeBytes =
-    normalizedMaxFileSizeMB !== undefined
-      ? Math.max(1, Math.floor(normalizedMaxFileSizeMB * 1024 * 1024))
-      : undefined;
+  const maxFileSizeBytes = sizeInBytes(maxFileSizeMB, 'maxFileSizeMB');
+  const maxTotalBytes = sizeInBytes(options.maxTotalSizeMB, 'maxTotalSizeMB');
   const normalizedMaxFiles = normalizeMaxFiles(maxFiles);
   const getInitialIndex = (date: string) =>
     maxFileSizeBytes === undefined
@@ -45,15 +42,18 @@ export function createRotatingFile(
   let stream = createLogFileStream(getActiveLogPath());
   let currentFileSize = stream.initialSize;
 
+  let activeSizeLimit: number | undefined;
+
   function cleanup() {
-    cleanupOldFiles(
+    activeSizeLimit = cleanupOldFiles({
       logDirectory,
       filename,
       retentionDays,
       archiveDirectory,
-      normalizedMaxFiles,
-      [activeLogFilename],
-    );
+      maxFiles: normalizedMaxFiles,
+      maxTotalBytes,
+      activeLogFilename,
+    });
   }
 
   if (stream.isOpen) {
@@ -104,9 +104,25 @@ export function createRotatingFile(
     }
   }
 
+  async function writeBatch(batch: string) {
+    await stream.write(batch);
+    if (
+      stream.isOpen &&
+      cleanupOnRotation &&
+      activeSizeLimit !== undefined &&
+      currentFileSize > activeSizeLimit
+    ) {
+      cleanup();
+    }
+  }
+
   async function write(currentBuffer: string[]) {
     if (maxFileSizeBytes === undefined) {
-      await stream.write(currentBuffer.join(''));
+      const batch = currentBuffer.join('');
+      if (activeSizeLimit !== undefined) {
+        currentFileSize += Buffer.byteLength(batch);
+      }
+      await writeBatch(batch);
       return;
     }
 
@@ -115,7 +131,7 @@ export function createRotatingFile(
       const bytes = Buffer.byteLength(entry);
       if (currentFileSize > 0 && currentFileSize + bytes > maxFileSizeBytes) {
         if (batch) {
-          await stream.write(batch);
+          await writeBatch(batch);
           batch = '';
         }
         await rotate(currentDate, currentFileIndex + 1);
@@ -128,7 +144,7 @@ export function createRotatingFile(
       batch += entry;
       currentFileSize += bytes;
     }
-    await stream.write(batch);
+    await writeBatch(batch);
   }
 
   async function close() {
@@ -137,10 +153,11 @@ export function createRotatingFile(
     }
     await stream.close();
     await archiveClosedFiles();
+    const checkArchiveCount =
+      archiveFormat !== 'none' && normalizedMaxFiles !== undefined;
     if (
       cleanupOnRotation &&
-      archiveFormat !== 'none' &&
-      normalizedMaxFiles !== undefined
+      (checkArchiveCount || maxTotalBytes !== undefined)
     ) {
       cleanup();
     }
@@ -170,17 +187,15 @@ function formatLogFilename(
   return `${filename}-${currentDate}-${index}.log`;
 }
 
-function normalizeMaxFileSizeMB(value: number | undefined): number | undefined {
+function sizeInBytes(value: number | undefined, name: string) {
   if (value === undefined) {
     return undefined;
   }
-
   if (!Number.isFinite(value) || value <= 0) {
-    console.warn('Invalid maxFileSizeMB value, size rotation disabled:', value);
+    console.warn(`Invalid ${name} value, limit disabled:`, value);
     return undefined;
   }
-
-  return value;
+  return Math.max(1, Math.floor(value * 1024 * 1024));
 }
 
 function normalizeMaxFiles(value: number | undefined): number | undefined {

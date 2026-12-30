@@ -90,6 +90,13 @@ export interface FileTransportOptions {
    * @default undefined (disabled)
    */
   maxFiles?: number;
+
+  /**
+   * Combined size budget for logs and archives in MiB, including the active file.
+   * Checked during cleanup. The active file is never removed.
+   * @default undefined (disabled)
+   */
+  maxTotalSizeMB?: number;
 }
 
 /**

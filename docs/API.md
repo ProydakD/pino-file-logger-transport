@@ -23,6 +23,13 @@ Interface for transport configuration options.
 | `archiveOnRotation` | `boolean` | `false` | Archive the closed segment on size rotation and older logs on date rotation, before cleanup |
 | `maxFileSizeMB` | `number` | disabled | Rotate current day file when size limit is reached (since `2.1.0`) |
 | `maxFiles` | `number` | disabled | Maximum managed files per directory (since `2.1.0`) |
+| `maxTotalSizeMB` | `number` | disabled | Combined budget in MiB for this base name across both directories |
+
+### Disk usage
+
+With `maxTotalSizeMB: 1024`, the transport targets 1 GiB of managed files. Cleanup first removes expired files, then applies `maxFiles` per directory and finally removes the oldest closed files by date, segment number and name until the combined size fits. The calculation uses actual file sizes after compression. Each directory is counted once.
+
+Cleanup runs at startup. With `cleanupOnRotation: true` (default), it also runs after rotation, at close and as a batch crosses the remaining budget while older files exist. A batch or compression can temporarily exceed the budget. The active log counts toward the total and is always kept, even if it exceeds the budget by itself. Use `maxFileSizeMB` to rotate that file.
 
 ## Main Functions
 
